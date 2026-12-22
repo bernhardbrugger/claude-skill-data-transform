@@ -8,7 +8,7 @@ Bug reports, wrong conversions and pull requests are all welcome.
 git clone https://github.com/bernhardbrugger/claude-skill-data-transform.git
 cd claude-skill-data-transform
 python -m venv .venv            # .venv/Scripts/activate on Windows, source .venv/bin/activate elsewhere
-pip install pytest pyyaml       # the scripts themselves need only the standard library
+pip install pytest pyyaml tomli # the scripts themselves need only the standard library
 pytest -q                       # or one area: pytest -q -k explode
 ```
 
@@ -39,7 +39,8 @@ Open an issue with:
   (`strict_json` in the tests rejects `NaN`), parse TOML with `tomllib`, and load SQL into SQLite.
 - `transform.py` and `infer_schema.py` must agree on types: if one changes how a column is typed, the other changes
   with it, and a test converts the same file with both.
-- The scripts stay standard-library only; PyYAML stays optional (YAML input and high-fidelity YAML output).
+- The scripts stay standard-library only; PyYAML (YAML input, high-fidelity YAML output) and tomli (TOML input before
+  Python 3.11) stay optional.
 - Add a line under `## Unreleased` in `CHANGELOG.md` when users would notice the change. If a README example's output
   changes, run the example and paste the real output. If the change affects what Claude should do, update
   `skills/data-transform/SKILL.md` too.
@@ -47,7 +48,7 @@ Open an issue with:
 
 ## Out of scope
 
-XML, TOML and Markdown are output-only, and Excel files are not read. Please open an issue first if you want to
+Markdown is output-only, and XML and Excel files are not read. Please open an issue first if you want to
 change that, so we can agree on the approach.
 
 By contributing you agree that your work is released under the MIT licence of this project.

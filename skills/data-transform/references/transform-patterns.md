@@ -79,10 +79,10 @@ python scripts/transform.py orders.json --to sql --explode items --table order_l
 
 ```bash
 # NDJSON → CSV
-python scripts/transform.py app.log --to csv -o logs.csv
+python scripts/transform.py app.log --from ndjson --to csv -o logs.csv
 
 # Preview as markdown table (first 20 rows via head)
-python scripts/transform.py app.log --to markdown | head -22
+python scripts/transform.py app.log --from ndjson --to markdown | head -22
 
 # Pipe directly from a running process
 tail -f app.log | python scripts/transform.py --from ndjson --to csv

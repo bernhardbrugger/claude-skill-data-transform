@@ -177,6 +177,13 @@ TOML 1.0 has no null type. Columns with `None` values are **omitted** from the T
 ### Output structure
 Each row becomes an `[[record]]` array-of-tables entry. Keys are always double-quoted. Nested objects are written as TOML inline tables (`{ "name" = "Anna" }` style), arrays as TOML arrays, and strings are escaped (quotes, backslashes, newlines, control characters), so the output parses with any TOML 1.0 parser.
 
+### Reading TOML
+- A file whose only top-level key is an array of tables (`[[record]]`) gives one row per table, so TOML output reads back as the same rows (without the nulls).
+- Any other document is one row, like a JSON object. Use `--explode server` for one row per `[[server]]`, `--flatten` for nested tables.
+- Dates and times become ISO text (`2024-01-31` is a `DATE` column in SQL). `nan` and `inf` become text, because JSON has no such numbers. Written back to TOML they are therefore strings.
+- Strings are not parsed: `zip = "5"` stays text.
+- Python 3.11+ has the parser built in; on 3.8–3.10 run `pip install tomli`.
+
 ### TOML is suitable for
 Config files, small reference tables. It is **not** suitable for large datasets — use JSON or CSV instead.
 

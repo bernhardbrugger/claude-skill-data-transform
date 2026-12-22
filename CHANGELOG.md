@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- **TOML input.** `transform.py` and `infer_schema.py` read `.toml` files (and `--from toml`). A file that holds one array of tables (`[[record]]`, what `--to toml` writes) gives one row per table; any other document is one row, so nothing is dropped, and `--explode` splits it. Dates become ISO text (`DATE` in SQL), `nan`/`inf` text, because JSON has no such numbers. Uses Python's own parser from 3.11 on; older versions need `pip install tomli`.
 - **Piped input is read as UTF-8 on Windows too.** Windows decodes a pipe with its ANSI code page, so `cat cities.csv | transform.py --to json` turned `Zürich` into `ZÃ¼rich` without a message, and `--encoding` had no effect on piped input. Piped input is now UTF-8 (with or without BOM) or what `--encoding` says; input that does not decode ends with a hint instead of wrong letters.
 - **Markdown output escapes every pipe.** A `|` in a column name or inside a nested object or array was written as it is, which adds a column: the table did not render, or the row was cut. Only plain text cells were escaped before.
 - **A CSV column with booleans and numbers is text in the schema too.** `transform.py` keeps `yes` and `5` in one column as the strings `"yes"` and `"5"`, but `infer_schema.py` called the column `integer` (`INTEGER` in its SQL), so the converted rows failed the schema and the two `CREATE TABLE`s disagreed. Such a column is now `string`/`TEXT` in both. JSON input with real `true` and `5` keeps `["boolean", "integer"]`.

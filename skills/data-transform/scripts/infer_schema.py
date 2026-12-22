@@ -3,7 +3,7 @@
 infer_schema.py — Schema inference from data files
 Part of the claude-skill-data-transform skill.
 
-Analyzes CSV, JSON, or NDJSON files and outputs one of:
+Analyzes CSV, TSV, JSON, NDJSON or TOML files and outputs one of:
   json-schema  (default)  JSON Schema draft-07
   sql                     CREATE TABLE DDL
   summary                 Human-readable column stats
@@ -231,6 +231,11 @@ def load_rows(path: str, sample: int) -> Tuple[List[Dict], int]:
                         rows.append(json.loads(s))
         return rows, total
 
+    if ext == "toml":
+        from transform import read_toml  # the script next to this one: one parser for both
+        rows = list(read_toml(path, encoding="utf-8-sig"))
+        return rows[:sample], len(rows)
+
     # Unknown extension — try CSV as fallback
     enc = _sniff_encoding(path)
     rows, total = [], 0
@@ -346,7 +351,7 @@ def main() -> None:
 
     p = argparse.ArgumentParser(
         prog="infer_schema.py",
-        description="Infer schema from CSV, JSON, or NDJSON data files.",
+        description="Infer schema from CSV, TSV, JSON, NDJSON or TOML data files.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 examples:
@@ -357,7 +362,7 @@ examples:
         """,
     )
     p.add_argument("input",
-                   help="Data file to analyze (CSV, TSV, JSON, NDJSON)")
+                   help="Data file to analyze (CSV, TSV, JSON, NDJSON, TOML)")
     p.add_argument("--output", "-o", default="json-schema",
                    choices=["json-schema", "sql", "summary"],
                    help="Output format (default: json-schema)")
@@ -374,7 +379,7 @@ examples:
 
     rows, total = load_rows(args.input, args.sample)
     ext = os.path.splitext(args.input)[1].lower().lstrip(".")
-    parse_text = ext not in ("json", "ndjson", "jsonl")
+    parse_text = ext not in ("json", "ndjson", "jsonl", "toml")
     if not rows:
         sys.exit("No rows found in input file.")
 

@@ -8,9 +8,11 @@ Supported conversions (from → to):
   JSON       → csv, ndjson, sql, yaml, markdown, toml
   NDJSON     → csv, json, sql, yaml, markdown
   YAML       → csv, json, ndjson, sql, markdown
+  TOML       → csv, json, ndjson, sql, yaml, markdown
 
 Requirements: Python 3.8+  (stdlib only)
 Optional:     pip install pyyaml   # for YAML input/output
+              pip install tomli    # for TOML input on Python 3.8-3.10 (built in since 3.11)
 
 Usage:
   python transform.py data.csv --to json
@@ -43,6 +45,14 @@ try:
     _HAS_YAML = True
 except ImportError:
     _HAS_YAML = False
+
+try:
+    import tomllib as _toml  # Python 3.11+
+except ImportError:
+    try:
+        import tomli as _toml  # the same parser as a package, for older versions
+    except ImportError:
+        _toml = None
 
 # ── Types & constants ─────────────────────────────────────────────────────
 
@@ -109,12 +119,13 @@ def _detect_format(path: Optional[str]) -> str:
         "json": "json",
         "ndjson": "ndjson", "jsonl": "ndjson",
         "yaml": "yaml", "yml": "yaml",
+        "toml": "toml",
     }
     if ext not in known:
-        # Reading an XML or TOML file as CSV used to give an empty or garbled result without
+        # Reading an XML file as CSV used to give an empty or garbled result without
         # any message; say so instead.
         sys.exit(f"Cannot tell the input format of '.{ext}' files. Input formats are csv, tsv, "
-                 "json, ndjson and yaml; if the file really is one of them, pass --from.")
+                 "json, ndjson, yaml and toml; if the file really is one of them, pass --from.")
     return known[ext]
 
 
@@ -236,6 +247,42 @@ def read_yaml(source, encoding: str = "utf-8") -> Iterator[Row]:
     if isinstance(data, list):
         yield from data
     elif isinstance(data, dict):
+        yield data
+
+
+def _toml_plain(v: Any) -> Any:
+    """TOML values that JSON does not know as text: dates and times in ISO form, nan and inf by
+    name (as from a CSV cell)."""
+    if isinstance(v, dict):
+        return {k: _toml_plain(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_toml_plain(x) for x in v]
+    if isinstance(v, (datetime.date, datetime.time)):  # datetime is a date
+        return v.isoformat()
+    if isinstance(v, float) and (v != v or v in (float("inf"), float("-inf"))):
+        return str(v)
+    return v
+
+
+def read_toml(source, encoding: str = "utf-8") -> Iterator[Row]:
+    """A file that holds one array of tables and nothing else ([[record]] ..., what write_toml
+    makes) gives one row per table. Any other document is one row, like a JSON object."""
+    if _toml is None:
+        sys.exit("TOML input requires Python 3.11+, or on older versions:  pip install tomli")
+    fh, owned = _open(source, encoding)
+    try:
+        text = fh.read()
+    finally:
+        if owned:
+            fh.close()
+    try:
+        data = _toml_plain(_toml.loads(text))
+    except _toml.TOMLDecodeError as e:
+        sys.exit(f"Not valid TOML: {e}")
+    only = next(iter(data.values())) if len(data) == 1 else None
+    if isinstance(only, list) and only and all(isinstance(x, dict) for x in only):
+        yield from only
+    elif data:
         yield data
 
 
@@ -535,7 +582,7 @@ examples:
                    choices=["json","ndjson","csv","tsv","sql","yaml","markdown","md","toml"],
                    help="Output format")
     p.add_argument("--from", dest="from_fmt",
-                   choices=["csv","tsv","json","ndjson","yaml"],
+                   choices=["csv","tsv","json","ndjson","yaml","toml"],
                    help="Force input format (auto-detected from extension otherwise)")
     p.add_argument("--table",    default="data",
                    help="SQL table name (default: data)")
@@ -612,6 +659,8 @@ def main() -> None:
         rows_iter = read_ndjson(source, encoding=enc)
     elif from_fmt == "yaml":
         rows_iter = read_yaml(source, encoding=enc)
+    elif from_fmt == "toml":
+        rows_iter = read_toml(source, encoding=enc)
     else:
         sys.exit(f"Unsupported input format: {from_fmt!r}")
 
@@ -624,7 +673,7 @@ def main() -> None:
     # ── Write
     if streaming:
         # True streaming path: rows go to the output as they are read, nothing is collected.
-        # (JSON and YAML input are still parsed as a whole; CSV/TSV/NDJSON input is streamed.)
+        # (JSON, YAML and TOML input are still parsed as a whole; CSV/TSV/NDJSON input is streamed.)
         out = open(args.output, "w", encoding="utf-8") if args.output else sys.stdout
         written = 0
         try:

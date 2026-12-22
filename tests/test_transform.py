@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -447,6 +448,87 @@ def test_csv_column_with_booleans_and_numbers_is_text_in_both_scripts(tmp_path):
         assert f"{col} {typ}" in ddl and f"{col} {typ}" in sql, col
 
 
+# ── TOML input ─────────────────────────────────────────────────────────────
+
+def needs_toml():
+    if t._toml is None:
+        pytest.skip("no TOML parser: Python < 3.11 without tomli")
+
+
+def toml_rows(text):
+    needs_toml()
+    return list(t.read_toml(io.StringIO(text)))
+
+
+def test_toml_output_reads_back_as_the_same_rows():
+    rows = [{"id": 1, "zip": "01067", "ok": True, "r": 0.5, 'k "q"': "a\\b\n\tc",
+             "user": {"tags": ["a", "b"], "n": {"x": 1}}},
+            {"id": 2, "zip": "80331"}]
+    assert toml_rows(t.write_toml(rows)) == rows
+
+
+def test_toml_document_with_more_than_one_table_array_is_one_row():
+    # Picking [[server]] here would drop the title without a word.
+    text = 'title = "x"\n[[server]]\nip = "a"\n[[server]]\nip = "b"\n'
+    assert toml_rows(text) == [{"title": "x", "server": [{"ip": "a"}, {"ip": "b"}]}]
+    # Two table arrays, the first one first in the file: the second must not disappear.
+    assert toml_rows('[[a]]\nx = 1\n[[b]]\ny = 2\n') == [{"a": [{"x": 1}], "b": [{"y": 2}]}]
+    assert toml_rows("a = [1, 2]\n") == [{"a": [1, 2]}]
+    assert toml_rows("a = []\n") == [{"a": []}]
+    assert toml_rows("# nothing\n") == []
+
+
+def test_toml_config_with_explode_gives_one_row_per_table(tmp_path):
+    needs_toml()
+    f = tmp_path / "c.toml"
+    f.write_text('title = "x"\n[[server]]\nip = "a"\n[[server]]\nip = "b"\n', encoding="utf-8")
+    res = run(str(f), "--to", "csv", "--explode", "server")
+    assert res.stdout.splitlines() == ["title,server__ip", "x,a", "x,b"]
+
+
+def test_toml_dates_and_special_floats_are_valid_json_and_sql(tmp_path):
+    needs_toml()
+    f = tmp_path / "d.toml"
+    f.write_text("[[r]]\nd = 2024-01-31\nat = 2024-01-31T10:00:00Z\nt = 07:30:00\n"
+                 "n = nan\ni = [inf, -inf, 1.5]\n", encoding="utf-8")
+    res = run(str(f), "--to", "json")
+    assert strict_json(res.stdout) == [{"d": "2024-01-31", "at": "2024-01-31T10:00:00+00:00",
+                                        "t": "07:30:00", "n": "nan", "i": ["inf", "-inf", 1.5]}]
+    assert '"d" DATE' in run(str(f), "--to", "sql", "--dialect", "postgres").stdout
+
+
+def test_toml_strings_are_not_parsed_like_csv_cells():
+    assert toml_rows('zip = "5"\nanswer = "yes"\nnone = "N/A"\n') == [
+        {"zip": "5", "answer": "yes", "none": "N/A"}]
+
+
+def test_invalid_toml_is_an_error_message_not_a_traceback():
+    needs_toml()
+    res = run("--from", "toml", "--to", "json", stdin="a = \n")
+    assert res.returncode != 0 and res.stdout == ""
+    assert "Not valid TOML" in res.stderr and "line 1" in res.stderr
+    assert "Traceback" not in res.stderr
+
+
+def test_toml_without_a_parser_says_what_to_install(monkeypatch):
+    monkeypatch.setattr(t, "_toml", None)
+    with pytest.raises(SystemExit, match="pip install tomli"):
+        list(t.read_toml(io.StringIO("a = 1")))
+
+
+def test_infer_schema_reads_toml_like_transform(tmp_path):
+    needs_toml()
+    f = tmp_path / "d.toml"
+    f.write_text('[[r]]\nid = 1\nzip = "5"\nd = 2024-01-31\n[[r]]\nid = 2\nzip = "6"\nd = 2024-02-01\n',
+                 encoding="utf-8")
+    ddl = subprocess.run([sys.executable, str(SCRIPT.with_name("infer_schema.py")), str(f), "--output", "sql"],
+                         capture_output=True, text=True, encoding="utf-8")
+    assert ddl.returncode == 0, ddl.stderr
+    sql = run(str(f), "--to", "sql", "--dialect", "postgres").stdout
+    for col in ('"id" INTEGER', '"zip" TEXT', '"d" DATE'):
+        assert col in ddl.stdout and col in sql
+
+
 # ── input formats and the format table ─────────────────────────────────────
 
 SAMPLES = {
@@ -455,6 +537,7 @@ SAMPLES = {
     "json": '[{"a": 1, "b": "x"}, {"a": 2, "b": "y"}]',
     "ndjson": '{"a": 1, "b": "x"}\n{"a": 2, "b": "y"}\n',
     "yaml": "- a: 1\n  b: x\n- a: 2\n  b: y\n",
+    "toml": '[[row]]\na = 1\nb = "x"\n\n[[row]]\na = 2\nb = "y"\n',
 }
 OUTPUTS = ["csv", "tsv", "json", "ndjson", "sql", "yaml", "markdown", "toml"]
 
@@ -464,14 +547,18 @@ OUTPUTS = ["csv", "tsv", "json", "ndjson", "sql", "yaml", "markdown", "toml"]
 def test_every_documented_input_converts_to_every_documented_output(tmp_path, src, to):
     if src == "yaml":
         pytest.importorskip("yaml")
+    if src == "toml":
+        needs_toml()
     f = tmp_path / f"d.{src}"
     f.write_text(SAMPLES[src], encoding="utf-8")
     res = run(str(f), "--to", to)
     assert res.returncode == 0, res.stderr
     assert "x" in res.stdout and "y" in res.stdout
+    if to == "json":
+        assert strict_json(res.stdout) == [{"a": 1, "b": "x"}, {"a": 2, "b": "y"}]
 
 
-@pytest.mark.parametrize("ext", ["xml", "toml", "md", "html"])
+@pytest.mark.parametrize("ext", ["xml", "md", "html"])
 def test_an_unknown_extension_is_refused_not_read_as_csv(tmp_path, ext):
     f = tmp_path / f"d.{ext}"
     f.write_text("<a><b>1</b></a>", encoding="utf-8")

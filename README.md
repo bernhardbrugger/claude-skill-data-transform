@@ -76,7 +76,7 @@ This Claude Code skill gives Claude two powerful Python scripts and expert knowl
 | "Generate a CREATE TABLE for this CSV" | Runs `infer_schema.py data.csv --output sql` |
 | "Make this a markdown table" | Runs `transform.py data.csv --to markdown` |
 
-**No external dependencies for CSV, TSV, JSON and NDJSON.** Pure Python 3.8+ stdlib; reading YAML needs `pip install pyyaml`.
+**No external dependencies for CSV, TSV, JSON and NDJSON.** Pure Python 3.8+ stdlib; reading YAML needs `pip install pyyaml`, and reading TOML on Python 3.8–3.10 needs `pip install tomli`.
 
 ---
 
@@ -85,11 +85,12 @@ This Claude Code skill gives Claude two powerful Python scripts and expert knowl
 | From \ To  | CSV | JSON | NDJSON | SQL | YAML | Markdown | TOML |
 |------------|:---:|:----:|:------:|:---:|:----:|:--------:|:----:|
 | CSV / TSV  | ✓   | ✓    | ✓      | ✓   | ✓    | ✓        | ✓    |
-| JSON       | ✓   | —    | ✓      | ✓   | ✓    | ✓        | ✓    |
-| NDJSON     | ✓   | ✓    | —      | ✓   | ✓    | ✓        | ✓    |
+| JSON       | ✓   | ✓    | ✓      | ✓   | ✓    | ✓        | ✓    |
+| NDJSON     | ✓   | ✓    | ✓      | ✓   | ✓    | ✓        | ✓    |
 | YAML       | ✓   | ✓    | ✓      | ✓   | ✓    | ✓        | ✓    |
+| TOML       | ✓   | ✓    | ✓      | ✓   | ✓    | ✓        | ✓    |
 
-Every cell is checked by the test suite (reading YAML needs PyYAML; TSV output is `--to tsv`). XML, TOML and Markdown are not accepted as input; a file with an unknown extension is refused with a message instead of being read as CSV (use `--from` to force a format).
+Every cell is checked by the test suite (reading YAML needs PyYAML, reading TOML needs Python 3.11+ or `pip install tomli`; TSV output is `--to tsv`). XML and Markdown are not accepted as input; a file with an unknown extension is refused with a message instead of being read as CSV (use `--from` to force a format).
 
 ---
 
@@ -137,8 +138,11 @@ python transform.py data.json --to sql --table users --dialect postgres
 # CSV → Markdown table
 python transform.py data.csv --to markdown
 
-# NDJSON logs → CSV
-python transform.py app.log --to csv
+# NDJSON logs → CSV (.log is no known extension, so name the format)
+python transform.py app.log --from ndjson --to csv
+
+# TOML → JSON; a config with several tables is one row, --explode splits an array of tables
+python transform.py servers.toml --to json --explode server
 
 # Pipe from stdin
 cat records.ndjson | python transform.py --from ndjson --to csv
@@ -180,7 +184,7 @@ python transform.py export.csv --to sql --null-values "N/A,#N/A,unknown,-,–"
 
 When this skill is active, Claude:
 
-- **Auto-detects** input format from file extension (`.csv`, `.json`, `.ndjson`, `.yaml`, `.tsv`)
+- **Auto-detects** input format from file extension (`.csv`, `.json`, `.ndjson`, `.yaml`, `.toml`, `.tsv`)
 - **Infers types** — integers, floats, booleans, dates, and nulls from string values
 - **Handles encoding** — auto-detects UTF-8, UTF-8 BOM, and Latin-1; accepts `--encoding` override
 - **Normalises nulls** — empty cells, `NULL`, `N/A`, `n/a`, `none`, `nil`, `NaN`, `-`
@@ -194,6 +198,7 @@ When this skill is active, Claude:
 
 - **Python 3.8+** (no install needed — included in macOS, most Linux, and Windows 10+)
 - **PyYAML** *(optional)* — `pip install pyyaml` for YAML input or high-fidelity YAML output
+- **tomli** *(optional)* — `pip install tomli` for TOML input on Python 3.8–3.10; newer versions have the parser built in
 
 ---
 
@@ -217,7 +222,7 @@ Key flags:
   --explode      Expand array field (nested paths like user__tags work): one output row per element
   --null-values  Extra null strings, comma-separated
   --no-infer     Keep all values as strings
-  --stream       Write rows as they are read (CSV/TSV/NDJSON output; JSON/YAML input is still read whole)
+  --stream       Write rows as they are read (CSV/TSV/NDJSON output; JSON/YAML/TOML input is still read whole)
   --pretty       Pretty-print JSON output
   -o FILE        Write to file instead of stdout
 ```
@@ -248,7 +253,7 @@ MIT — free to use, modify, and redistribute.
 
 ## Development
 ```bash
-pip install pytest pyyaml
+pip install pytest pyyaml tomli
 pytest
 ```
 The tests cover type inference, explode/flatten, every writer (TOML output is parsed back with `tomllib` on Python 3.11+) and streaming. CI runs the tests on Linux and Windows (`.github/workflows/ci.yml`).
