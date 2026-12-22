@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -247,6 +248,32 @@ def test_yaml_roundtrip_with_pyyaml():
 def test_stdin_ndjson_to_csv():
     r = run("--from", "ndjson", "--to", "csv", stdin='{"a":1,"b":"x"}\n{"a":2,"b":"y"}\n')
     assert r.stdout.splitlines() == ["a,b", "1,x", "2,y"]
+
+
+def _run_bytes(data, *args):
+    # Without PYTHONIOENCODING / PYTHONUTF8, so that Windows shows its real default.
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONIOENCODING", "PYTHONUTF8")}
+    return subprocess.run([sys.executable, str(SCRIPT), *args], input=data, capture_output=True, env=env)
+
+
+@pytest.mark.parametrize("data, extra", [
+    ("city\nZürich – 東京\n".encode("utf-8"), []),
+    ("city\nZürich – 東京\n".encode("utf-8-sig"), []),            # BOM is no part of the name
+    ("city\nZürich – 東京\n".encode("utf-16"), ["--encoding", "utf-16"]),
+])
+def test_stdin_is_decoded_like_a_file(data, extra):
+    res = _run_bytes(data, "--to", "json", *extra)
+    assert res.returncode == 0, res.stderr
+    assert json.loads(res.stdout.decode("utf-8")) == [{"city": "Zürich – 東京"}]
+
+
+def test_stdin_in_another_encoding_is_refused_with_a_hint():
+    data = "city\nZürich\n".encode("cp1252")
+    res = _run_bytes(data, "--to", "json")
+    assert res.returncode != 0 and res.stdout == b""
+    assert b"--encoding" in res.stderr and b"Traceback" not in res.stderr
+    assert json.loads(_run_bytes(data, "--to", "json", "--encoding", "cp1252").stdout.decode("utf-8")) == [
+        {"city": "Zürich"}]
 
 
 def test_stream_output_matches_normal_output(tmp_path):

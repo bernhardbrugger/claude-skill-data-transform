@@ -580,7 +580,10 @@ def main() -> None:
 
     # ── Resolve source & encoding
     src = None if args.input == "-" else args.input
-    enc = args.encoding or ((_detect_encoding(src)) if src else "utf-8")
+    enc = args.encoding or (_detect_encoding(src) if src else "utf-8-sig")
+    if src is None and hasattr(sys.stdin, "reconfigure"):
+        # Windows decodes a pipe with the ANSI code page: "Zürich" arrived as "ZÃ¼rich".
+        sys.stdin.reconfigure(encoding=enc, errors="strict", newline="")
 
     from_fmt  = args.from_fmt or _detect_format(src)
     to_fmt    = {"md": "markdown"}.get(args.to, args.to)
@@ -689,4 +692,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except UnicodeDecodeError as e:
+        sys.exit(f"The input is not valid {e.encoding}. Pass its encoding, e.g. --encoding cp1252.")
