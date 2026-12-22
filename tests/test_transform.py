@@ -223,6 +223,13 @@ def test_markdown_escapes_pipes_and_newlines():
     assert out.splitlines()[2] == "| x\\|y | l1 l2 |  | true |"
 
 
+def test_markdown_escapes_pipes_in_headers_and_nested_values():
+    # An unescaped pipe adds a column: GitHub then shows no table (header) or cuts the row (cell).
+    out = t.write_markdown([{"a|b": 1, "c": {"x": "y|z"}}]).splitlines()
+    assert out[0] == "| a\\|b | c |"
+    assert out[2] == '| 1 | {"x": "y\\|z"} |'
+
+
 def test_yaml_fallback_quotes_risky_strings(monkeypatch):
     monkeypatch.setattr(t, "_HAS_YAML", False)
     out = t.write_yaml([{"a": "x: y", "b": True, "c": None, "d": "plain"}])

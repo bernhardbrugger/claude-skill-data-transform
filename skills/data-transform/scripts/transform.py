@@ -431,11 +431,10 @@ def write_markdown(rows: List[Row]) -> str:
             return ""
         if isinstance(x, bool):
             return "true" if x else "false"
-        if isinstance(x, (dict, list)):
-            return json.dumps(x, ensure_ascii=False)
-        return str(x).replace("|", "\\|").replace("\n", " ").replace("\r", "")
+        s = json.dumps(x, ensure_ascii=False, default=str) if isinstance(x, (dict, list)) else str(x)
+        return s.replace("|", "\\|").replace("\n", " ").replace("\r", "")
 
-    header = "| " + " | ".join(str(k) for k in keys) + " |"
+    header = "| " + " | ".join(cell(k) for k in keys) + " |"
     sep    = "| " + " | ".join("---" for _ in keys)   + " |"
     body   = ["| " + " | ".join(cell(r.get(k)) for k in keys) + " |" for r in rows]
     return "\n".join([header, sep] + body) + "\n"
