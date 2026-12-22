@@ -529,6 +529,98 @@ def test_infer_schema_reads_toml_like_transform(tmp_path):
         assert col in ddl.stdout and col in sql
 
 
+# ── Markdown input ─────────────────────────────────────────────────────────
+
+def md_rows(text, **kw):
+    return list(t.read_markdown(io.StringIO(text), **kw))
+
+
+def test_markdown_output_reads_back_as_the_same_rows(tmp_path):
+    rows = [{"a|b": 1, "path": "C:\\dir\\", "s": "x|y", "zip": "01067", "ok": True, "j": '{"k": "p|q"}'},
+            {"a|b": 2, "path": "a\\|b", "s": None, "zip": "80331", "ok": False, "j": "-x"}]
+    f = tmp_path / "d.md"
+    f.write_text(t.write_markdown(rows), encoding="utf-8")
+    res = run(str(f), "--to", "json")
+    assert res.returncode == 0 and res.stderr == ""
+    assert strict_json(res.stdout) == rows
+
+
+@pytest.mark.parametrize("text", [
+    "|a|b|\n|-|-|\n|1|2|\n",
+    "a | b\n--- | ---\n1 | 2\n",                          # no outer pipes
+    "| a | b |\r\n| :--- | ---: |\r\n| 1 | 2 |\r\n",      # alignment, CRLF
+    "   - item\n\n     | a | b |\n     |:-:|---|\n     | 1 | 2 |",   # indented in a list, no last newline
+    "# Title\nText with a | pipe\n\n---\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nMore | text\n",
+    "| a | b |\n|---|---|\n| 1 | 2 |\n## Next heading\n",
+    "| a | b |\n|---|---|\n| 1 | 2 |\n</details>\n",
+    "Here you go:\n```markdown\n| a | b |\n|---|---|\n| 1 | 2 |\n```\nDone.\n",
+    "```inline``` code\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```\n| old | x |\n|---|---|\n| 8 | 9 |\n```\n",
+    "```\n| old | x |\n|---|---|\n| 8 | 9 |\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n",
+])
+def test_markdown_table_is_found_in_its_surroundings(text):
+    assert md_rows(text) == [{"a": "1", "b": "2"}]
+
+
+def test_markdown_cells_keep_their_formatting():
+    assert md_rows("| a |\n|---|\n| **b** [x](http://e.org) `c\\|d` \\* |\n") == [
+        {"a": r"**b** [x](http://e.org) `c|d` \*"}]
+
+
+def test_markdown_row_that_starts_with_a_dash_or_inline_html_is_a_row():
+    # With an outer pipe "| - | 1 |" is no list item; <b> is no block and does not end the table.
+    assert md_rows("| a | b |\n|---|---|\n| - | 1 |\n<b>x</b> | 2\n") == [
+        {"a": "-", "b": "1"}, {"a": "<b>x</b>", "b": "2"}]
+
+
+def test_markdown_empty_and_repeated_headers_keep_every_column():
+    assert md_rows("|  | n | n | n_2 | n |\n|---|---|---|---|---|\n| r | 1 | 2 | 3 | 4 |\n") == [
+        {"col0": "r", "n": "1", "n_3": "2", "n_2": "3", "n_4": "4"}]
+
+
+def test_markdown_short_and_long_rows(capsys):
+    assert md_rows("| a | b |\n|---|---|\n| 1 |\n| 1 | 2 | lost |\n| 1 | 2 | |\n") == [
+        {"a": "1", "b": ""}, {"a": "1", "b": "2"}, {"a": "1", "b": "2"}]
+    err = capsys.readouterr().err
+    assert err.count("warning") == 1 and "line 4" in err and "lost" in err
+
+
+def test_markdown_with_several_tables_warns_and_lets_you_choose(tmp_path):
+    f = tmp_path / "d.md"
+    f.write_text("| a |\n|---|\n| 1 |\n\n| b |\n|---|\n| 2 |\n", encoding="utf-8")
+    first = run(str(f), "--to", "json")
+    assert strict_json(first.stdout) == [{"a": 1}]
+    assert "2 tables" in first.stderr and "--md-table" in first.stderr
+    for n, want in (("1", {"a": 1}), ("2", {"b": 2})):
+        res = run(str(f), "--to", "json", "--md-table", n)
+        assert strict_json(res.stdout) == [want] and res.stderr == ""
+    for n in ("0", "3"):
+        res = run(str(f), "--to", "json", "--md-table", n)
+        assert res.returncode != 0 and "2 table(s)" in res.stderr
+
+
+@pytest.mark.parametrize("text", ["", "just text\n", "Heading\n---\n", "| a | b |\n|---|\n| 1 | 2 |\n"])
+def test_markdown_without_a_table_is_refused(text):
+    res = run("--from", "md", "--to", "json", stdin=text)
+    assert res.returncode != 0 and res.stdout == ""
+    assert "No Markdown table found" in res.stderr
+
+
+def test_markdown_types_like_csv_in_both_scripts(tmp_path):
+    f = tmp_path / "d.md"
+    f.write_text("| id | zip | d | s |\n|---:|---|---|---|\n| 1 | 01067 | 2024-01-31 | N/A |\n"
+                 "| 2 | 80331 | 2024-02-01 | 1.5 |\n", encoding="utf-8")
+    assert strict_json(run(str(f), "--to", "json").stdout)[0] == {
+        "id": 1, "zip": "01067", "d": "2024-01-31", "s": None}
+    assert strict_json(run(str(f), "--to", "json", "--no-infer").stdout)[0]["id"] == "1"
+    ddl = subprocess.run([sys.executable, str(SCRIPT.with_name("infer_schema.py")), str(f), "--output", "sql"],
+                         capture_output=True, text=True, encoding="utf-8")
+    assert ddl.returncode == 0, ddl.stderr
+    sql = run(str(f), "--to", "sql", "--dialect", "postgres").stdout
+    for col in ('"id" INTEGER', '"zip" TEXT', '"d" DATE'):
+        assert col in ddl.stdout and col in sql
+    assert '"s" REAL' in ddl.stdout and '"s" DOUBLE PRECISION' in sql
+
+
 # ── input formats and the format table ─────────────────────────────────────
 
 SAMPLES = {
@@ -538,6 +630,7 @@ SAMPLES = {
     "ndjson": '{"a": 1, "b": "x"}\n{"a": 2, "b": "y"}\n',
     "yaml": "- a: 1\n  b: x\n- a: 2\n  b: y\n",
     "toml": '[[row]]\na = 1\nb = "x"\n\n[[row]]\na = 2\nb = "y"\n',
+    "md": "| a | b |\n| --- | --- |\n| 1 | x |\n| 2 | y |\n",
 }
 OUTPUTS = ["csv", "tsv", "json", "ndjson", "sql", "yaml", "markdown", "toml"]
 
@@ -558,7 +651,7 @@ def test_every_documented_input_converts_to_every_documented_output(tmp_path, sr
         assert strict_json(res.stdout) == [{"a": 1, "b": "x"}, {"a": 2, "b": "y"}]
 
 
-@pytest.mark.parametrize("ext", ["xml", "md", "html"])
+@pytest.mark.parametrize("ext", ["xml", "html"])
 def test_an_unknown_extension_is_refused_not_read_as_csv(tmp_path, ext):
     f = tmp_path / f"d.{ext}"
     f.write_text("<a><b>1</b></a>", encoding="utf-8")

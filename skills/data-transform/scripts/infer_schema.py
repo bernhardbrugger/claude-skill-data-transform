@@ -3,7 +3,7 @@
 infer_schema.py — Schema inference from data files
 Part of the claude-skill-data-transform skill.
 
-Analyzes CSV, TSV, JSON, NDJSON or TOML files and outputs one of:
+Analyzes CSV, TSV, JSON, NDJSON, TOML or Markdown (table) files and outputs one of:
   json-schema  (default)  JSON Schema draft-07
   sql                     CREATE TABLE DDL
   summary                 Human-readable column stats
@@ -198,7 +198,7 @@ def _sniff_encoding(path: str) -> str:
     return "latin-1"
 
 
-def load_rows(path: str, sample: int) -> Tuple[List[Dict], int]:
+def load_rows(path: str, sample: int, md_table: Optional[int] = None) -> Tuple[List[Dict], int]:
     """Read up to `sample` rows; return (rows, total_count)."""
     ext = os.path.splitext(path)[1].lower().lstrip(".")
 
@@ -234,6 +234,11 @@ def load_rows(path: str, sample: int) -> Tuple[List[Dict], int]:
     if ext == "toml":
         from transform import read_toml  # the script next to this one: one parser for both
         rows = list(read_toml(path, encoding="utf-8-sig"))
+        return rows[:sample], len(rows)
+
+    if ext in ("md", "markdown"):
+        from transform import read_markdown
+        rows = list(read_markdown(path, encoding=_sniff_encoding(path), number=md_table))
         return rows[:sample], len(rows)
 
     # Unknown extension — try CSV as fallback
@@ -351,7 +356,7 @@ def main() -> None:
 
     p = argparse.ArgumentParser(
         prog="infer_schema.py",
-        description="Infer schema from CSV, TSV, JSON, NDJSON or TOML data files.",
+        description="Infer schema from CSV, TSV, JSON, NDJSON, TOML or Markdown (table) data files.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 examples:
@@ -362,7 +367,7 @@ examples:
         """,
     )
     p.add_argument("input",
-                   help="Data file to analyze (CSV, TSV, JSON, NDJSON, TOML)")
+                   help="Data file to analyze (CSV, TSV, JSON, NDJSON, TOML, Markdown)")
     p.add_argument("--output", "-o", default="json-schema",
                    choices=["json-schema", "sql", "summary"],
                    help="Output format (default: json-schema)")
@@ -372,12 +377,14 @@ examples:
                    help="Max rows to analyze for inference (default: 1000)")
     p.add_argument("--enum-threshold", type=int, default=20,
                    help="Max unique values before a column stops being enum (default: 20)")
+    p.add_argument("--md-table", type=int, default=None, metavar="N",
+                   help="Markdown input: read the Nth table (default: the first)")
     args = p.parse_args()
 
     if not os.path.isfile(args.input):
         sys.exit(f"File not found: {args.input!r}")
 
-    rows, total = load_rows(args.input, args.sample)
+    rows, total = load_rows(args.input, args.sample, args.md_table)
     ext = os.path.splitext(args.input)[1].lower().lstrip(".")
     parse_text = ext not in ("json", "ndjson", "jsonl", "toml")
     if not rows:

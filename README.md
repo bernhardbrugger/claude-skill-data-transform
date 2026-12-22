@@ -89,8 +89,9 @@ This Claude Code skill gives Claude two powerful Python scripts and expert knowl
 | NDJSON     | ✓   | ✓    | ✓      | ✓   | ✓    | ✓        | ✓    |
 | YAML       | ✓   | ✓    | ✓      | ✓   | ✓    | ✓        | ✓    |
 | TOML       | ✓   | ✓    | ✓      | ✓   | ✓    | ✓        | ✓    |
+| Markdown   | ✓   | ✓    | ✓      | ✓   | ✓    | ✓        | ✓    |
 
-Every cell is checked by the test suite (reading YAML needs PyYAML, reading TOML needs Python 3.11+ or `pip install tomli`; TSV output is `--to tsv`). XML and Markdown are not accepted as input; a file with an unknown extension is refused with a message instead of being read as CSV (use `--from` to force a format).
+Every cell is checked by the test suite (reading YAML needs PyYAML, reading TOML needs Python 3.11+ or `pip install tomli`; TSV output is `--to tsv`). Markdown input means a pipe table in the file; the text around it is skipped. XML is not accepted as input; a file with an unknown extension is refused with a message instead of being read as CSV (use `--from` to force a format).
 
 ---
 
@@ -144,6 +145,9 @@ python transform.py app.log --from ndjson --to csv
 # TOML → JSON; a config with several tables is one row, --explode splits an array of tables
 python transform.py servers.toml --to json --explode server
 
+# Table in a README or a pasted chat answer → CSV (--md-table 2 for the second table)
+python transform.py notes.md --to csv
+
 # Pipe from stdin
 cat records.ndjson | python transform.py --from ndjson --to csv
 ```
@@ -184,7 +188,7 @@ python transform.py export.csv --to sql --null-values "N/A,#N/A,unknown,-,–"
 
 When this skill is active, Claude:
 
-- **Auto-detects** input format from file extension (`.csv`, `.json`, `.ndjson`, `.yaml`, `.toml`, `.tsv`)
+- **Auto-detects** input format from file extension (`.csv`, `.json`, `.ndjson`, `.yaml`, `.toml`, `.md`, `.tsv`)
 - **Infers types** — integers, floats, booleans, dates, and nulls from string values
 - **Handles encoding** — auto-detects UTF-8, UTF-8 BOM, and Latin-1; accepts `--encoding` override
 - **Normalises nulls** — empty cells, `NULL`, `N/A`, `n/a`, `none`, `nil`, `NaN`, `-`
@@ -208,7 +212,7 @@ When this skill is active, Claude:
 usage: transform.py [-h] --to FORMAT [--from FORMAT] [--table NAME]
                     [--dialect sqlite|mysql|postgres] [--batch N]
                     [--delimiter CHAR] [--out-delimiter CHAR] [--no-header]
-                    [--null-values LIST] [--flatten] [--sep SEP]
+                    [--md-table N] [--null-values LIST] [--flatten] [--sep SEP]
                     [--explode FIELD] [--no-infer] [--stream] [--pretty]
                     [--encoding ENC] [-o FILE]
                     [input]
@@ -220,9 +224,10 @@ Key flags:
   --flatten      Recursively flatten nested JSON objects
   --sep          Separator for flattened key paths (default: __)
   --explode      Expand array field (nested paths like user__tags work): one output row per element
+  --md-table     Markdown input: read the Nth table (default: the first)
   --null-values  Extra null strings, comma-separated
   --no-infer     Keep all values as strings
-  --stream       Write rows as they are read (CSV/TSV/NDJSON output; JSON/YAML/TOML input is still read whole)
+  --stream       Write rows as they are read (CSV/TSV/NDJSON output; JSON/YAML/TOML/Markdown input is still read whole)
   --pretty       Pretty-print JSON output
   -o FILE        Write to file instead of stdout
 ```
@@ -232,6 +237,7 @@ Key flags:
 ```
 usage: infer_schema.py [-h] [--output json-schema|sql|summary]
                        [--table NAME] [--sample N] [--enum-threshold N]
+                       [--md-table N]
                        input
 
 Key flags:
@@ -239,6 +245,7 @@ Key flags:
   --table           Table name for SQL output
   --sample          Max rows to analyze (default: 1000)
   --enum-threshold  Max unique values to list as enum (default: 20)
+  --md-table        Markdown input: read the Nth table (default: the first)
 ```
 
 ---

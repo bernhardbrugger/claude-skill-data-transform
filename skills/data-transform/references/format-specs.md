@@ -160,6 +160,15 @@ Literal `|` inside a cell is escaped to `\|` automatically.
 ### Newlines in values
 Embedded newlines are replaced with a space — Markdown tables are single-line per row.
 
+### Reading a table
+- The first pipe table of the file is read; `--md-table N` reads another. A warning on stderr says when there are more.
+- Tables inside code fences count only if the file has no other table.
+- Which lines belong to a table follows GitHub: it ends at an empty line, heading, quote, list item, code fence or block HTML. A line of plain text directly under a table is therefore a row, as it is on GitHub.
+- Cells are typed per column like CSV cells (`--null-values` and `--no-infer` apply). Empty cells are null.
+- `\|` is read as `|`. Other backslashes and inline formatting (`**bold**`, links, `<br>`) stay as written.
+- An empty header becomes `col0`, `col1`, …; a repeated one gets `_2`, `_3`, …. Missing cells are null; cells beyond the header are dropped with a warning that names the line.
+- Tables inside block quotes (`> | a |`) are not found.
+
 ### No nested structure
 Dict and list values are JSON-stringified into a single cell. For readability, flatten before converting to Markdown.
 

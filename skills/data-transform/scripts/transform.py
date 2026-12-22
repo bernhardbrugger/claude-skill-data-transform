@@ -9,6 +9,7 @@ Supported conversions (from → to):
   NDJSON     → csv, json, sql, yaml, markdown
   YAML       → csv, json, ndjson, sql, markdown
   TOML       → csv, json, ndjson, sql, yaml, markdown
+  Markdown   → csv, json, ndjson, sql, yaml, toml       (a table in a .md file)
 
 Requirements: Python 3.8+  (stdlib only)
 Optional:     pip install pyyaml   # for YAML input/output
@@ -120,12 +121,13 @@ def _detect_format(path: Optional[str]) -> str:
         "ndjson": "ndjson", "jsonl": "ndjson",
         "yaml": "yaml", "yml": "yaml",
         "toml": "toml",
+        "md": "markdown", "markdown": "markdown",
     }
     if ext not in known:
         # Reading an XML file as CSV used to give an empty or garbled result without
         # any message; say so instead.
         sys.exit(f"Cannot tell the input format of '.{ext}' files. Input formats are csv, tsv, "
-                 "json, ndjson, yaml and toml; if the file really is one of them, pass --from.")
+                 "json, ndjson, yaml, toml and markdown; if the file really is one of them, pass --from.")
     return known[ext]
 
 
@@ -284,6 +286,92 @@ def read_toml(source, encoding: str = "utf-8") -> Iterator[Row]:
         yield from only
     elif data:
         yield data
+
+
+# A table's second line, e.g. |---|:-:|. The pipe is required: "---" alone is a heading or a rule.
+_MD_DELIM_RE = re.compile(r"^(?=.*\|)\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$")
+_MD_FENCE_RE = re.compile(r"^\s*(`{3,}(?=[^`]*$)|~{3,})(.*)$")
+# What ends a table besides an empty line, as on GitHub: heading, quote, list item, block HTML.
+_MD_BLOCK_RE = re.compile(
+    r"^\s*(?:#{1,6}(?:\s|$)|>|[-*+]\s|\d{1,9}[.)]\s|<!--|"
+    r"</?(?:details|div|h[1-6]|hr|ol|p|section|summary|table|ul)\b)", re.IGNORECASE)
+
+
+def _md_cells(line: str) -> List[str]:
+    """Cells of one table line. \\| is a pipe inside a cell (what write_markdown makes); every
+    other backslash and all inline formatting stay as written."""
+    line = line.strip()
+    cells = re.split(r"(?<!\\)\|", line[1:] if line.startswith("|") else line)
+    if len(cells) > 1 and cells[-1] == "":  # the closing pipe
+        cells.pop()
+    return [c.strip().replace("\\|", "|") for c in cells]
+
+
+def _md_columns(header: List[str]) -> List[str]:
+    """Column names: an empty one becomes col0, col1, ... and a repeated one gets _2, _3, ...,
+    so that no column overwrites another."""
+    names: List[str] = []
+    for i, name in enumerate(header):
+        base = name or f"col{i}"
+        name, n = base, 2
+        while name in names or (name != base and name in header):
+            name, n = f"{base}_{n}", n + 1
+        names.append(name)
+    return names
+
+
+def _md_tables(text: str) -> List[List[tuple]]:
+    """Every pipe table as [(line number, cells), ...], the header first. Tables inside code
+    fences count only when there is no other: chat answers often put the table in a fence."""
+    lines = re.split(r"\r\n|\r|\n", text)
+    plain: List[List[tuple]] = []
+    fenced: List[List[tuple]] = []
+    fence = ""
+    i = 0
+    while i < len(lines):
+        m = _MD_FENCE_RE.match(lines[i])
+        if m and not fence:
+            fence = m[1]
+        elif m and m[1].startswith(fence) and not m[2].strip():
+            fence = ""
+        elif i + 1 < len(lines) and lines[i].strip() and _MD_DELIM_RE.match(lines[i + 1]):
+            header = _md_cells(lines[i])
+            if len(header) == len(_md_cells(lines[i + 1])):
+                table = [(i + 1, header)]
+                i += 2
+                while i < len(lines) and lines[i].strip() and not (
+                        _MD_FENCE_RE.match(lines[i]) or _MD_BLOCK_RE.match(lines[i])):
+                    table.append((i + 1, _md_cells(lines[i])))
+                    i += 1
+                (fenced if fence else plain).append(table)
+                continue
+        i += 1
+    return plain or fenced
+
+
+def read_markdown(source, encoding: str = "utf-8", number: Optional[int] = None) -> Iterator[Row]:
+    """The rows of one pipe table (the first by default). All values are strings."""
+    fh, owned = _open(source, encoding)
+    try:
+        tables = _md_tables(fh.read())
+    finally:
+        if owned:
+            fh.close()
+    if not tables:
+        sys.exit("No Markdown table found. A table needs a header line and a line like |---|---| under it.")
+    if number is not None and not 1 <= number <= len(tables):
+        sys.exit(f"--md-table {number}: the input has {len(tables)} table(s), counted from 1.")
+    (_, header), *body = tables[number - 1 if number else 0]
+    names = _md_columns(header)
+    if number is None and len(tables) > 1:
+        print(f"warning: the input has {len(tables)} tables; reading the first "
+              f"({', '.join(names)}). Pass --md-table N for another one.", file=sys.stderr)
+    for line, cells in body:
+        if any(cells[len(names):]):
+            print(f"warning: line {line} has more cells than the header; dropped: "
+                  f"{', '.join(cells[len(names):])}. A pipe inside a cell is written \\|.",
+                  file=sys.stderr)
+        yield dict(zip(names, cells + [""] * (len(names) - len(cells))))
 
 
 # ── Transformations ───────────────────────────────────────────────────────
@@ -582,7 +670,7 @@ examples:
                    choices=["json","ndjson","csv","tsv","sql","yaml","markdown","md","toml"],
                    help="Output format")
     p.add_argument("--from", dest="from_fmt",
-                   choices=["csv","tsv","json","ndjson","yaml","toml"],
+                   choices=["csv","tsv","json","ndjson","yaml","toml","markdown","md"],
                    help="Force input format (auto-detected from extension otherwise)")
     p.add_argument("--table",    default="data",
                    help="SQL table name (default: data)")
@@ -597,6 +685,8 @@ examples:
                    help="Output CSV field delimiter (default: ,)")
     p.add_argument("--no-header", action="store_true",
                    help="Input CSV has no header row (columns named col0, col1, …)")
+    p.add_argument("--md-table", type=int, default=None, metavar="N",
+                   help="Markdown input: read the Nth table (default: the first)")
     p.add_argument("--null-values", default=_DEFAULT_NULLS,
                    help="Comma-separated list of strings to treat as NULL")
     p.add_argument("--flatten", action="store_true",
@@ -633,6 +723,7 @@ def main() -> None:
         sys.stdin.reconfigure(encoding=enc, errors="strict", newline="")
 
     from_fmt  = args.from_fmt or _detect_format(src)
+    from_fmt  = {"md": "markdown"}.get(from_fmt, from_fmt)
     to_fmt    = {"md": "markdown"}.get(args.to, args.to)
     out_delim = "\t" if args.to == "tsv" else args.out_delimiter
 
@@ -661,6 +752,11 @@ def main() -> None:
         rows_iter = read_yaml(source, encoding=enc)
     elif from_fmt == "toml":
         rows_iter = read_toml(source, encoding=enc)
+    elif from_fmt == "markdown":
+        # Cells are text, as in CSV, and get the same types per column.
+        rows_iter = read_markdown(source, encoding=enc, number=args.md_table)
+        if infer:
+            rows_iter = iter(infer_columns(list(rows_iter), nulls))
     else:
         sys.exit(f"Unsupported input format: {from_fmt!r}")
 
@@ -673,7 +769,7 @@ def main() -> None:
     # ── Write
     if streaming:
         # True streaming path: rows go to the output as they are read, nothing is collected.
-        # (JSON, YAML and TOML input are still parsed as a whole; CSV/TSV/NDJSON input is streamed.)
+        # (JSON, YAML, TOML and Markdown input are still parsed as a whole; CSV/TSV/NDJSON input is streamed.)
         out = open(args.output, "w", encoding="utf-8") if args.output else sys.stdout
         written = 0
         try:

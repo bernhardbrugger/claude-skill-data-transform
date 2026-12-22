@@ -16,9 +16,9 @@ version: 1.1.0
 
 # Data Transform
 
-Convert CSV, TSV, JSON, NDJSON, YAML and TOML (input) into any of CSV, TSV, JSON, NDJSON, SQL,
-YAML, Markdown tables and TOML (output) with two bundled Python scripts. XML and
-Markdown are not accepted as input. Handles encoding detection, type inference, null
+Convert CSV, TSV, JSON, NDJSON, YAML, TOML and Markdown tables (input) into any of CSV, TSV, JSON, NDJSON, SQL,
+YAML, Markdown tables and TOML (output) with two bundled Python scripts. XML is
+not accepted as input. Handles encoding detection, type inference, null
 normalization, nested-object flattening, array explosion, and large-file streaming. Only the
 standard library is needed, except that reading YAML requires `pip install pyyaml` and reading
 TOML before Python 3.11 requires `pip install tomli`.
@@ -56,6 +56,7 @@ cat records.ndjson | python scripts/transform.py --from ndjson --to csv
 | NDJSON     |  ✓  |  ✓   |   ✓    |  ✓  |  ✓   |    ✓     |  ✓   |
 | YAML       |  ✓  |  ✓   |   ✓    |  ✓  |  ✓   |    ✓     |  ✓   |
 | TOML       |  ✓  |  ✓   |   ✓    |  ✓  |  ✓   |    ✓     |  ✓   |
+| Markdown   |  ✓  |  ✓   |   ✓    |  ✓  |  ✓   |    ✓     |  ✓   |
 
 ## Key Options: transform.py
 
@@ -68,12 +69,13 @@ cat records.ndjson | python scripts/transform.py --from ndjson --to csv
 | `--batch` | `500` | Rows per SQL INSERT statement |
 | `--delimiter` | `,` | Input CSV field delimiter |
 | `--no-header` | false | Input CSV has no header row |
+| `--md-table N` | first | Markdown input: read the Nth table of the file |
 | `--null-values` | `null,NULL,N/A,…` | Comma-separated strings to treat as NULL |
 | `--flatten` | false | Recursively flatten nested JSON objects |
 | `--sep` | `__` | Key separator for flattened paths (e.g. `address__city`) |
 | `--explode FIELD` | — | Expand array field: one row per element. Also accepts a nested path (`user__tags` or `user.tags`); an empty array keeps the row with the field set to null. Runs before `--flatten` |
 | `--no-infer` | false | Keep all values as strings (skip type inference) |
-| `--stream` | false | Write rows as they are read (CSV/TSV/NDJSON output). CSV/TSV/NDJSON input is read row by row; JSON/YAML/TOML input is still parsed whole. CSV columns come from the first row (a warning lists columns dropped later) |
+| `--stream` | false | Write rows as they are read (CSV/TSV/NDJSON output). CSV/TSV/NDJSON input is read row by row; JSON/YAML/TOML/Markdown input is still parsed whole. CSV columns come from the first row (a warning lists columns dropped later) |
 | `--pretty` | false | Pretty-print JSON output |
 | `--encoding` | auto | Force input encoding (e.g. `latin-1`, `cp1252`) |
 | `-o FILE` | stdout | Write output to file instead of stdout |
@@ -86,8 +88,9 @@ cat records.ndjson | python scripts/transform.py --from ndjson --to csv
 | `--table` | `data` | Table name for SQL output |
 | `--sample` | `1000` | Max rows to analyze |
 | `--enum-threshold` | `20` | Max unique values before dropping enum detection |
+| `--md-table N` | first | Markdown input: read the Nth table of the file |
 
-CSV cells are parsed into numbers, booleans and dates; JSON, NDJSON and TOML values keep their
+CSV and Markdown cells are parsed into numbers, booleans and dates; JSON, NDJSON and TOML values keep their
 type (`"5"` stays a string), as they do in `transform.py`'s output.
 
 ## Recommended Workflow for Unknown Data
@@ -124,6 +127,10 @@ double-underscore column names (`address__city`, `address__zip`).
 
 **TOML config files** — a file with only `[[record]]` tables gives one row per table. Any other
 document is one row; use `--explode server` to get one row per `[[server]]`.
+
+**A table pasted as Markdown** — save it as `.md` or pipe it with `--from md`. Text around the table is
+skipped. If the script warns that there are several tables, choose one with `--md-table N`. Formatting
+in cells (`**bold**`, links) is kept as written.
 
 **Files > 100 MB** — use `--stream` with NDJSON/CSV input and NDJSON/CSV output. Convert big JSON arrays to NDJSON first, because JSON input is parsed as a whole.
 

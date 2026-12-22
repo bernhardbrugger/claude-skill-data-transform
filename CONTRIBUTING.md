@@ -48,7 +48,7 @@ Open an issue with:
 
 ## Out of scope
 
-Markdown is output-only, and XML and Excel files are not read. Please open an issue first if you want to
+XML and Excel files are not read, and of a Markdown file only its pipe tables are. Please open an issue first if you want to
 change that, so we can agree on the approach.
 
 By contributing you agree that your work is released under the MIT licence of this project.
