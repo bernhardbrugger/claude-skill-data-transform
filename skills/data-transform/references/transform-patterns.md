@@ -216,12 +216,9 @@ python scripts/transform.py orders.csv --to sql --table orders >> setup.sql
 **Scenario**: The CSV has no header row; you know what the columns mean.
 
 ```bash
-# Step 1: Convert with auto-generated names col0, col1, …
-python scripts/transform.py raw.csv --to json --no-header --pretty
-
-# The output has keys "col0", "col1", etc.
-# Step 2: Use jq or a small Python script to rename them,
-# or pass the column mapping in natural language and Claude handles it.
+# The columns are called col0, col1, …; give them names while converting
+python scripts/transform.py raw.csv --to json --no-header --pretty \
+  --rename col0=id,col1=name,col2=signup
 ```
 
 ---
@@ -259,6 +256,7 @@ Alternatively, load into SQLite and pivot with SQL aggregation.
 | Format conversion | `transform.py` | `--to FORMAT` |
 | Flatten nested JSON | `transform.py` | `--flatten [--sep]` |
 | Explode array field | `transform.py` | `--explode FIELD` |
+| Filter, sort, select, rename | `transform.py` | `--where` `--sort` `--select` `--rename` |
 | Large file (>100 MB) | `transform.py` | `--stream` (ndjson/csv out) |
 | Understand column types | `infer_schema.py` | `--output summary` |
 | Generate CREATE TABLE | `infer_schema.py` | `--output sql` |

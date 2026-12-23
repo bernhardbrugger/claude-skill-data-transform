@@ -26,6 +26,7 @@ Usage:
   cat records.ndjson | python transform.py --from ndjson --to csv
   python transform.py big.csv --to ndjson --stream
   python transform.py data.csv --to sql -o seed.sql
+  python transform.py orders.csv --to csv --where "total>=100" --sort total:desc --select id,total
 """
 
 import argparse
@@ -34,6 +35,7 @@ import csv
 import datetime
 import io
 import json
+import operator
 import os
 import re
 import sys
@@ -437,6 +439,152 @@ def explode(rows: Iterator[Row], field: str, sep: str = "__") -> Iterator[Row]:
             yield row
 
 
+# ── Rows and columns: --where, --sort, --select, --rename ──────────────────
+
+_WHERE_RE = re.compile(r"^(.+?)\s*(==|!=|<=|>=|=|<|>|~)\s*(.*)$", re.DOTALL)
+_ORDER = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
+
+
+def _names(text: str, option: str) -> List[str]:
+    """A comma-separated list; a name that holds a comma goes in double quotes, as in CSV."""
+    names = [n.strip() for n in next(csv.reader([text], skipinitialspace=True), [])]
+    if not names or "" in names:
+        sys.exit(f"{option} {text!r}: expected column names separated by commas.")
+    return names
+
+
+def parse_where(text: str) -> tuple:
+    """'total >= 100' -> (column, operator, value as written)."""
+    m = _WHERE_RE.match(text.strip())
+    if not m:
+        sys.exit(f"--where {text!r}: expected COLUMN OPERATOR VALUE with one of = != < <= > >= ~, "
+                 "e.g. --where \"total>=100\".")
+    column, op, value = m[1].strip(), m[2].replace("==", "="), m[3]
+    if not value and op not in ("=", "!="):
+        sys.exit(f"--where {text!r}: {op} needs a value.")
+    return column, op, "" if value == '""' else value
+
+
+def parse_sort(text: str) -> List[tuple]:
+    """'total:desc,name' -> [('total', True), ('name', False)]."""
+    keys = []
+    for name in _names(text, "--sort"):
+        base, colon, direction = name.rpartition(":")
+        if colon and base and direction.lower() in ("asc", "desc"):
+            keys.append((base, direction.lower() == "desc"))
+        else:
+            keys.append((name, False))
+    return keys
+
+
+def parse_rename(text: str) -> Dict[str, str]:
+    """'old=new,old2=new2' -> {'old': 'new', 'old2': 'new2'}."""
+    out: Dict[str, str] = {}
+    for pair in _names(text, "--rename"):
+        old, _, new = (x.strip() for x in pair.partition("="))
+        if not old or not new:
+            sys.exit(f"--rename {pair!r}: expected OLD=NEW.")
+        if old in out:
+            sys.exit(f"--rename names the column {old!r} twice.")
+        out[old] = new
+    return out
+
+
+def matches(have: Any, column: str, op: str, value: str, nulls: frozenset) -> bool:
+    """One --where condition on one cell. The value is read like a CSV cell; in double quotes it
+    is text. A comparison that has no sensible answer stops the run, because leaving the row
+    out would look like a result."""
+    quoted = len(value) >= 2 and value[0] == value[-1] == '"'
+    text = value[1:-1] if quoted else value
+    want = text if quoted else _infer(value, nulls)
+    if have is None:
+        return {"=": want is None, "!=": want is not None}.get(op, False)
+    if want is None and value == "" and op in ("=", "!="):
+        return (have == "") == (op == "=")
+    if isinstance(have, (dict, list)):
+        sys.exit(f"--where: column {column!r} holds nested data; use --flatten or --explode first.")
+    if op == "~":
+        return text.casefold() in str(_csv_cell(have)).casefold()
+    if op in ("=", "!="):
+        same = have == text if isinstance(have, str) else _kind(have) == _kind(want) and have == want
+        return same == (op == "=")
+    if _kind(have) == _kind(want) == "number":
+        return _ORDER[op](have, want)
+    if isinstance(have, str) and isinstance(want, str):
+        return _ORDER[op](have, want)
+    hint = ""
+    if isinstance(have, str) and _kind(want) == "number":
+        hint = (f" The column holds text. Write '\"{text}\"' to compare as text; if only some cells "
+                "are no numbers, name them in --null-values.")
+    sys.exit(f"--where: cannot compare {column} = {have!r} with {value!r} by {op}.{hint}")
+
+
+def _sort_key(v: Any) -> tuple:
+    """Numbers, then booleans, then text without regard to case, then nested values."""
+    if isinstance(v, str):
+        return 2, v.casefold(), v
+    if isinstance(v, (dict, list)):
+        return 3, json.dumps(v, ensure_ascii=False, default=str)
+    return (1 if isinstance(v, bool) else 0), v
+
+
+def sort_rows(rows: List[Row], keys: List[tuple]) -> List[Row]:
+    """Stable sort; rows without a value come last in both directions."""
+    for name, desc in reversed(keys):
+        filled = [r for r in rows if r.get(name) not in (None, "")]
+        empty = [r for r in rows if r.get(name) in (None, "")]
+        rows = sorted(filled, key=lambda r: _sort_key(r[name]), reverse=desc) + empty
+    return rows
+
+
+def _rename_row(row: Row, names: Dict[str, str]) -> Row:
+    out: Row = {}
+    for k, v in row.items():
+        new = names.get(k, k)
+        if new in out:
+            sys.exit(f"--rename: two columns would be called {new!r}.")
+        out[new] = v
+    return out
+
+
+def shape(rows: Iterator[Row], where: List[tuple], sort: List[tuple], select: List[str],
+          rename: Dict[str, str], nulls: frozenset) -> Iterator[Row]:
+    """Filter, sort, select, rename, in this order, so every option but the last step uses the
+    names of the input and a filter may use a column that is not selected."""
+    not_selected = [c for c in rename if select and c not in select]
+    if not_selected:
+        sys.exit(f"--rename: {', '.join(not_selected)} is not in --select.")
+    seen: Dict[Any, None] = {}
+    kept = 0
+
+    def filtered() -> Iterator[Row]:
+        nonlocal kept
+        for row in rows:
+            if not isinstance(row, dict):
+                sys.exit("--where, --sort, --select and --rename need rows with named columns; "
+                         f"the input holds {row!r}.")
+            seen.update(dict.fromkeys(row))
+            if all(matches(row.get(c), c, op, v, nulls) for c, op, v in where):
+                kept += 1
+                yield row
+
+    for row in (sort_rows(list(filtered()), sort) if sort else filtered()):
+        if select:
+            # A column that this row lacks is null: every row has the same columns in this order.
+            row = {c: row.get(c) for c in select}
+        yield _rename_row(row, rename) if rename else row
+
+    # Rows may differ in their columns, so a name is only known to be wrong at the end. Without
+    # --stream nothing has been written by then.
+    wanted = [c for c, _, _ in where] + [c for c, _ in sort] + select + list(rename)
+    unknown = [c for c in dict.fromkeys(wanted) if c not in seen]
+    if seen and unknown:
+        sys.exit(f"No column named {', '.join(map(repr, unknown))}. "
+                 f"Columns: {', '.join(str(c) for c in seen if c is not None)}")
+    if seen and not kept:
+        print("warning: no row matches --where.", file=sys.stderr)
+
+
 # ── Writers ───────────────────────────────────────────────────────────────
 
 def _all_keys(rows: List[Row]) -> List[str]:
@@ -662,6 +810,7 @@ examples:
   cat records.ndjson | transform.py --from ndjson --to csv
   transform.py big.csv --to ndjson --stream
   transform.py data.csv --to sql --batch 1000 -o seed.sql
+  transform.py orders.csv --to csv --where "total>=100" --sort total:desc --select id,total
         """,
     )
     p.add_argument("input", nargs="?", default="-",
@@ -695,6 +844,15 @@ examples:
                    help="Key-path separator when flattening (default: __)")
     p.add_argument("--explode", metavar="FIELD",
                    help="Expand an array field: one output row per element")
+    p.add_argument("--where", metavar="COND", action="append", default=[],
+                   help="Keep rows that match, e.g. \"total>=100\" (= != < <= > >=, ~ contains; "
+                        "\"city=\" is empty); repeat it to require several conditions")
+    p.add_argument("--sort", metavar="COLS",
+                   help="Sort by columns, e.g. total:desc,name; empty values come last")
+    p.add_argument("--select", metavar="COLS",
+                   help="Write only these columns, in this order, e.g. id,name")
+    p.add_argument("--rename", metavar="OLD=NEW",
+                   help="Rename columns, e.g. id=customer_id,zip=postcode")
     p.add_argument("--no-infer", action="store_true",
                    help="Keep all values as strings; skip type inference")
     p.add_argument("--stream", action="store_true",
@@ -732,6 +890,13 @@ def main() -> None:
     source = sys.stdin if src is None else src
     streaming = args.stream and to_fmt in ("ndjson", "csv", "tsv")
 
+    where  = [parse_where(w) for w in args.where]
+    sort   = parse_sort(args.sort) if args.sort is not None else []
+    select = _names(args.select, "--select") if args.select is not None else []
+    rename = parse_rename(args.rename) if args.rename is not None else {}
+    if sort and streaming:
+        sys.exit("--sort needs all rows in memory; run it without --stream.")
+
     # ── Read
     if from_fmt in ("csv", "tsv"):
         delim = "\t" if from_fmt == "tsv" else args.delimiter
@@ -765,6 +930,8 @@ def main() -> None:
         rows_iter = explode(rows_iter, args.explode, sep=args.sep)
     if args.flatten:
         rows_iter = (flatten(r, sep=args.sep) for r in rows_iter)
+    if where or sort or select or rename:
+        rows_iter = shape(rows_iter, where, sort, select, rename, nulls)
 
     # ── Write
     if streaming:

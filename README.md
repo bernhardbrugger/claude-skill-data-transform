@@ -161,6 +161,18 @@ python transform.py api_response.json --to csv --flatten
 python transform.py orders.json --to csv --explode items
 ```
 
+### Pick rows and columns
+```bash
+# Paid orders from 100 up, largest first, two columns with new names
+python transform.py orders.csv --to csv --where "total>=100" --where paid=true \
+  --sort total:desc --select id,total --rename id=order,total=amount
+
+# Rows without a city; rows whose city contains "wien" (upper or lower case)
+python transform.py orders.csv --to markdown --where "city="
+python transform.py orders.csv --to markdown --where "city~wien"
+```
+Put a `--where` condition in quotes, because the shell reads `>` and `<` as redirection. Several conditions must all match. Numbers compare as numbers and ISO dates by day. A comparison that makes no sense (`zip>50000` when the ZIP codes are text) stops with a message instead of leaving rows out, and so does a column name that does not exist.
+
 ### Schema inference
 ```bash
 # Human-readable column summary
@@ -213,7 +225,9 @@ usage: transform.py [-h] --to FORMAT [--from FORMAT] [--table NAME]
                     [--dialect sqlite|mysql|postgres] [--batch N]
                     [--delimiter CHAR] [--out-delimiter CHAR] [--no-header]
                     [--md-table N] [--null-values LIST] [--flatten] [--sep SEP]
-                    [--explode FIELD] [--no-infer] [--stream] [--pretty]
+                    [--explode FIELD] [--where COND] [--sort COLS]
+                    [--select COLS] [--rename OLD=NEW]
+                    [--no-infer] [--stream] [--pretty]
                     [--encoding ENC] [-o FILE]
                     [input]
 
@@ -225,6 +239,10 @@ Key flags:
   --sep          Separator for flattened key paths (default: __)
   --explode      Expand array field (nested paths like user__tags work): one output row per element
   --md-table     Markdown input: read the Nth table (default: the first)
+  --where        Keep rows that match: COLUMN and one of = != < <= > >= ~ (contains) and a value; repeatable
+  --sort         Sort by columns: total:desc,name (empty values last; not with --stream)
+  --select       Write only these columns, in this order
+  --rename       Rename columns: old=new,old2=new2
   --null-values  Extra null strings, comma-separated
   --no-infer     Keep all values as strings
   --stream       Write rows as they are read (CSV/TSV/NDJSON output; JSON/YAML/TOML/Markdown input is still read whole)

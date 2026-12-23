@@ -5,7 +5,7 @@ description: >
   "turn JSON into a table", "flatten nested JSON", "convert to YAML", "generate INSERT statements",
   "parse and reshape data", "normalize my CSV", "export data as markdown table", "convert
   spreadsheet data", "transform my data format", "change file format", "convert NDJSON to CSV",
-  "explode array field", or mentions converting between data formats like CSV, JSON, SQL, YAML,
+  "explode array field", "filter / sort these rows", "keep only these columns", "rename the columns", or mentions converting between data formats like CSV, JSON, SQL, YAML,
   TSV, Markdown tables, TOML, or NDJSON. Also use this skill when the user asks to
   "infer schema from data", "detect column types", "what columns are in this file",
   "generate CREATE TABLE from my data", "find null values", or "validate data structure".
@@ -36,6 +36,9 @@ python scripts/transform.py nested.json --to csv --flatten
 
 # Explode an array field (one row per element)
 python scripts/transform.py orders.json --to csv --explode items
+
+# Pick rows and columns (filter, sort, select, rename; always quote --where)
+python scripts/transform.py orders.csv --to csv --where "total>=100" --sort total:desc --select id,total
 
 # Understand your data first
 python scripts/infer_schema.py data.csv --output summary
@@ -74,6 +77,10 @@ cat records.ndjson | python scripts/transform.py --from ndjson --to csv
 | `--flatten` | false | Recursively flatten nested JSON objects |
 | `--sep` | `__` | Key separator for flattened paths (e.g. `address__city`) |
 | `--explode FIELD` | — | Expand array field: one row per element. Also accepts a nested path (`user__tags` or `user.tags`); an empty array keeps the row with the field set to null. Runs before `--flatten` |
+| `--where COND` | — | Keep rows that match `COLUMN OP VALUE`, OP one of `=` `!=` `<` `<=` `>` `>=` `~` (contains, any case). Repeat it: all conditions must match. `city=` means empty |
+| `--sort COLS` | — | Sort by columns, e.g. `total:desc,name`. Empty values come last. Not with `--stream` |
+| `--select COLS` | all | Write only these columns, in this order; a column that a row lacks is null |
+| `--rename OLD=NEW` | — | Rename columns, e.g. `id=order,zip=postcode` |
 | `--no-infer` | false | Keep all values as strings (skip type inference) |
 | `--stream` | false | Write rows as they are read (CSV/TSV/NDJSON output). CSV/TSV/NDJSON input is read row by row; JSON/YAML/TOML/Markdown input is still parsed whole. CSV columns come from the first row (a warning lists columns dropped later) |
 | `--pretty` | false | Pretty-print JSON output |
@@ -124,6 +131,13 @@ keep everything as string (useful before a SQL COPY load where the schema is alr
 double-underscore column names (`address__city`, `address__zip`).
 
 **One row per order item** — use `--explode items` where `items` is the array field name.
+
+**Only some rows or columns** — `--where`, `--sort`, `--select` and `--rename` run in this order, after
+`--explode` and `--flatten`. All of them take the names before renaming (after `--flatten`: `address__city`).
+Quote conditions (`--where "total>=100"`): an unquoted `>` writes a file. A row with an empty cell never
+matches `<` or `>`. Text and numbers are not compared by `<` or `>`: the run stops with a message. To compare a
+text column of equal length such as ZIP codes, quote the value inside the condition: `--where 'zip>="50000"'`.
+A name that contains a comma goes in double quotes: `--select '"last, first",id'`.
 
 **TOML config files** — a file with only `[[record]]` tables gives one row per table. Any other
 document is one row; use `--explode server` to get one row per `[[server]]`.

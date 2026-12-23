@@ -621,6 +621,164 @@ def test_markdown_types_like_csv_in_both_scripts(tmp_path):
     assert '"s" REAL' in ddl.stdout and '"s" DOUBLE PRECISION' in sql
 
 
+# ── --where, --sort, --select, --rename ────────────────────────────────────
+
+ORDERS = ("id,city,zip,total,paid,date\n"
+          "1,Wien,01067,120.5,true,2024-03-01\n"
+          "2,graz,80331,80,false,2024-01-15\n"
+          "3,Linz,10115,,true,2023-12-31\n"
+          "4,Wien,99999,300,true,2024-05-01\n"
+          "5,,20095,9,false,2024-02-01\n")
+
+
+def ids(*args, stdin=ORDERS):
+    """The ids of the rows that come out, in order."""
+    r = run("--to", "json", *args, stdin=stdin)
+    assert r.returncode == 0, r.stderr
+    return [row["id"] for row in strict_json(r.stdout)]
+
+
+@pytest.mark.parametrize("cond, expected", [
+    ("total>=120.5", [1, 4]), ("total > 120.5", [4]), ("total<80", [5]), ("total<=80", [2, 5]),
+    ("total=80.0", [2]),              # numbers are compared as numbers, not as text
+    ("total!=80", [1, 3, 4, 5]),
+    ("total=", [3]), ("total!=", [1, 2, 4, 5]), ("total=N/A", [3]), ('city=""', [5]),
+    ("city=Wien", [1, 4]), ("city == Wien", [1, 4]), ("city=wien", []),
+    ("city~IE", [1, 4]), ("total~0", [1, 2, 4]),
+    ("paid=yes", [1, 3, 4]), ("paid!=true", [2, 5]), ("paid=1", []),
+    ("date>=2024-02-01", [1, 4, 5]),
+    ("zip=01067", [1]), ('zip>"20095"', [2, 4]),
+])
+def test_where_keeps_the_matching_rows(cond, expected):
+    assert ids("--where", cond) == expected
+
+
+def test_where_conditions_add_up():
+    assert ids("--where", "city=Wien", "--where", "total<200") == [1]
+
+
+@pytest.mark.parametrize("cond, message", [
+    ("zip>50000", "holds text"),      # text against a number: no order that makes sense
+    ("total>abc", "cannot compare"), ("paid>0", "cannot compare"),
+    ("total", "expected COLUMN OPERATOR VALUE"), ("total>", "needs a value"), ("=5", "expected COLUMN"),
+])
+def test_where_stops_instead_of_dropping_rows_it_cannot_judge(cond, message):
+    r = run("--to", "json", "--where", cond, stdin=ORDERS)
+    assert r.returncode != 0 and r.stdout == ""
+    assert message in r.stderr
+
+
+def test_where_on_nested_data_points_to_flatten(tmp_path):
+    f = tmp_path / "n.json"
+    f.write_text('[{"id": 1, "user": {"city": "Wien"}}, {"id": 2, "user": {"city": "Graz"}}]',
+                 encoding="utf-8")
+    r = run(str(f), "--to", "json", "--where", "user=Wien")
+    assert r.returncode != 0 and "--flatten" in r.stderr
+    r = run(str(f), "--to", "json", "--flatten", "--where", "user__city=Wien")
+    assert strict_json(r.stdout) == [{"id": 1, "user__city": "Wien"}]
+
+
+def test_where_empty_or_not_works_on_nested_data():
+    rows = '[{"id": 1, "user": {"city": "Wien"}}, {"id": 2, "user": null}, {"id": 3}]'
+    assert ids("--from", "json", "--where", "user!=", stdin=rows) == [1]
+    assert ids("--from", "json", "--where", "user=", stdin=rows) == [2, 3]
+
+
+def test_where_reads_json_text_as_text():
+    rows = '[{"id": 1, "code": "5"}, {"id": 2, "code": 5}, {"id": 3, "code": "none"}, {"id": 4, "code": null}]'
+    args = ("--from", "json")
+    assert ids(*args, "--where", "code=5", stdin=rows) == [1, 2]
+    assert ids(*args, "--where", 'code="5"', stdin=rows) == [1]
+    assert ids(*args, "--where", "code=none", stdin=rows) == [3, 4]
+    assert ids(*args, "--where", "code=", stdin=rows) == [4]
+
+
+def test_where_without_a_match_says_so():
+    r = run("--to", "csv", "--where", "total>9999", stdin=ORDERS)
+    assert r.returncode == 0 and "no row matches" in r.stderr
+
+
+@pytest.mark.parametrize("sort, expected", [
+    ("total", [5, 2, 1, 4, 3]),       # 9 before 80: numbers, not text; the empty total is last
+    ("total:desc", [4, 1, 2, 5, 3]),  # ... in both directions
+    ("city", [2, 3, 1, 4, 5]),        # graz before Linz: case does not matter
+    ("city,total:desc", [2, 3, 4, 1, 5]),
+    ("paid:desc,date:ASC", [3, 1, 4, 2, 5]),
+])
+def test_sort(sort, expected):
+    assert ids("--sort", sort) == expected
+
+
+def test_sort_keeps_empty_cells_last_without_type_inference():
+    assert ids("--no-infer", "--sort", "city")[-1] == "5"
+
+
+def test_sort_a_column_whose_name_has_a_colon():
+    assert ids("--sort", "a:b:desc", stdin="id,a:b\n1,1\n2,2\n") == [2, 1]
+    assert ids("--sort", "a:b", stdin="id,a:b\n1,2\n2,1\n") == [2, 1]
+
+
+def test_sort_mixed_json_values_does_not_crash():
+    rows = '[{"id": 1, "v": "b"}, {"id": 2, "v": [1]}, {"id": 3, "v": true}, {"id": 4, "v": 2}, {"id": 5}]'
+    assert ids("--from", "json", "--sort", "v", stdin=rows) == [4, 3, 1, 2, 5]
+
+
+def test_select_and_rename_after_filter_and_sort():
+    # The filter and the sort use columns that are not in the output, by their input names.
+    r = run("--to", "csv", "--where", "paid=true", "--sort", "date:desc",
+            "--select", "total, id", "--rename", "id=order,total=amount", stdin=ORDERS)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout == "amount,order\n300,4\n120.5,1\n,3\n"
+
+
+def test_rename_can_swap_two_columns():
+    r = run("--to", "csv", "--rename", "a=b,b=a", stdin="a,b\n1,2\n")
+    assert r.stdout == "b,a\n1,2\n"
+
+
+def test_a_name_with_a_comma_goes_in_quotes():
+    r = run("--to", "csv", "--select", '"b,c",a', stdin='a,"b,c"\n1,2\n')
+    assert r.stdout == '"b,c",a\n2,1\n'
+
+
+@pytest.mark.parametrize("args, message", [
+    (["--select", "id,nope"], "No column named 'nope'"),
+    (["--sort", "nope"], "No column named 'nope'"),
+    (["--where", "nope=1"], "No column named 'nope'"),
+    (["--rename", "nope=x"], "No column named 'nope'"),
+    (["--rename", "id=city"], "two columns would be called 'city'"),
+    (["--rename", "id=a,id=b"], "twice"),
+    (["--rename", "id"], "expected OLD=NEW"),
+    (["--select", "id", "--rename", "city=town"], "not in --select"),
+    (["--select", "id,,city"], "separated by commas"),
+    (["--select", ""], "separated by commas"),
+])
+def test_wrong_column_options_write_nothing(args, message):
+    r = run("--to", "csv", *args, stdin=ORDERS)
+    assert r.returncode != 0 and r.stdout == ""
+    assert message in r.stderr
+
+
+def test_select_keeps_its_order_when_rows_have_different_columns():
+    rows = '{"b": 1}\n{"a": 2, "b": 3}\n'
+    for stream in ([], ["--stream"]):
+        r = run("--from", "ndjson", "--to", "csv", "--select", "a,b", *stream, stdin=rows)
+        assert r.returncode == 0 and r.stdout == "a,b\n,1\n2,3\n" and r.stderr == ""
+
+
+def test_options_work_while_streaming_except_sort():
+    r = run("--to", "csv", "--stream", "--where", "total>=100", "--select", "id", "--rename", "id=n",
+            stdin=ORDERS)
+    assert r.returncode == 0 and r.stdout == "n\n1\n4\n"
+    r = run("--to", "csv", "--stream", "--sort", "id", stdin=ORDERS)
+    assert r.returncode != 0 and r.stdout == "" and "--stream" in r.stderr
+
+
+def test_rows_that_are_not_objects_are_refused():
+    r = run("--from", "json", "--to", "json", "--select", "a", stdin="[1, 2]")
+    assert r.returncode != 0 and "named columns" in r.stderr and "Traceback" not in r.stderr
+
+
 # ── input formats and the format table ─────────────────────────────────────
 
 SAMPLES = {
