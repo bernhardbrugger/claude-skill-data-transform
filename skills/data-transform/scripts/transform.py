@@ -27,6 +27,7 @@ Usage:
   python transform.py big.csv --to ndjson --stream
   python transform.py data.csv --to sql -o seed.sql
   python transform.py orders.csv --to csv --where "total>=100" --sort total:desc --select id,total
+  python transform.py orders.csv --to csv --join customers.json --on customer_id=id
 """
 
 import argparse
@@ -159,18 +160,18 @@ def _kind(v: Any) -> str:
     return "text" if isinstance(v, str) else "other"
 
 
-def infer_columns(rows: List[Row], nulls: frozenset) -> List[Row]:
+def infer_columns(rows: List[Row], nulls: frozenset, text: frozenset = frozenset()) -> List[Row]:
     """Infer types per column instead of per value.
 
     Each string is parsed with _infer(); a column whose non-null values come out as different
     kinds (a ZIP column with "01067" and "80331", a column with "yes" and "maybe") keeps its
     original strings in every row, so one column never holds both numbers and text.
-    Integers and floats count as the same kind.
+    Integers and floats count as the same kind. Columns named in `text` stay text in any case.
     """
     typed = [{k: (_infer(v, nulls) if isinstance(v, str) else v) for k, v in r.items()}
              for r in rows]
     kinds: Dict[Any, str] = {}
-    text_cols = set()
+    text_cols = set(text)
     for r in typed:
         for k, v in r.items():
             if v is None or k in text_cols:
@@ -585,6 +586,144 @@ def shape(rows: Iterator[Row], where: List[tuple], sort: List[tuple], select: Li
         print("warning: no row matches --where.", file=sys.stderr)
 
 
+# ── Two files: --join, --on, --how ─────────────────────────────────────────
+
+def parse_on(text: str) -> List[tuple]:
+    """'customer_id=id,country' -> [('customer_id', 'id'), ('country', 'country')]."""
+    pairs = []
+    for item in _names(text, "--on"):
+        left, eq, right = (x.strip() for x in item.partition("="))
+        if not left or (eq and not right):
+            sys.exit(f"--on {item!r}: expected COLUMN or COLUMN=COLUMN_IN_THE_OTHER_FILE.")
+        pairs.append((left, right or left))
+    return pairs
+
+
+def _join_side(rows: List[Any], cols: List[str], name: str) -> None:
+    """Stop if the key columns cannot be used."""
+    for row in rows:
+        if not isinstance(row, dict):
+            sys.exit(f"--join needs rows with named columns; {name} holds {row!r}.")
+        for c in cols:
+            if isinstance(row.get(c), (dict, list)):
+                sys.exit(f"--on: column {c!r} of {name} holds nested data; use --flatten first.")
+    have = _all_keys(rows)
+    missing = [c for c in cols if c not in have]
+    if rows and missing:
+        sys.exit(f"--on: no column named {', '.join(map(repr, missing))} in {name}. "
+                 f"Columns: {', '.join(str(c) for c in have if c is not None)}")
+
+
+def _key_text(v: Any) -> str:
+    """A key as text: 5 and 5.0 are the same number, so they are the same text."""
+    return str(int(v)) if isinstance(v, float) and v.is_integer() else str(_csv_cell(v))
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n:,} {word}{'' if n == 1 else 's'}"
+
+
+def _key_list(keys: Dict[tuple, Any], limit: int = 10) -> str:
+    """Text in quotes, so that "5" and 5 or a trailing space can be told apart."""
+    shown = [" + ".join(json.dumps(v, ensure_ascii=False, default=str) for v in k)
+             for k in list(keys)[:limit]]
+    return ", ".join(shown) + (f" and {len(keys) - limit:,} more" if len(keys) > limit else "")
+
+
+def join(left: List[Row], right: List[Row], on: List[tuple], how: str, nulls: frozenset,
+         cells: tuple = (False, False), names: tuple = ("the input", "the other file")) -> List[Row]:
+    """Rows of `left` with the columns of the `right` rows that have the same key.
+
+    `cells` says for each side whether its strings are cells that still need their type (CSV,
+    Markdown). The type of a key column is decided over both files: 80331 is a number in a file
+    without "01067" and text in a file with it, and must match all the same. Keys of different
+    kinds are compared as text. An empty key matches nothing, as in SQL. What found no partner
+    is reported on stderr.
+    """
+    sides = [left, right]
+    for i, rows in enumerate(sides):
+        _join_side(rows, [pair[i] for pair in on], names[i])
+    as_text = []
+    for pair in on:
+        kinds = set()
+        for rows, col, cell in zip(sides, pair, cells):
+            for row in rows:
+                v = row.get(col)
+                v = _infer(v, nulls) if cell and isinstance(v, str) else v
+                if v not in (None, ""):
+                    kinds.add(_kind(v))
+        as_text.append(len(kinds) > 1)
+    left, right = (
+        infer_columns(rows, nulls, frozenset(p[i] for p, text in zip(on, as_text) if text))
+        if cells[i] else rows for i, rows in enumerate(sides))
+
+    def key(row: Row, i: int) -> Optional[tuple]:
+        values = [row.get(pair[i]) for pair in on]
+        if any(v is None or v == "" for v in values):
+            return None
+        return tuple(_key_text(v) if text else v for v, text in zip(values, as_text))
+
+    partners: Dict[tuple, List[Row]] = {}
+    empty = [0, 0]
+    for row in right:
+        k = key(row, 1)
+        if k is None:
+            empty[1] += 1
+        else:
+            partners.setdefault(k, []).append(row)
+
+    # The key columns of the right side repeat the left ones and are dropped. Any other name that
+    # both sides use gets a number, so that no column overwrites another.
+    right_keys = {pair[1] for pair in on}
+    extra = [c for c in _all_keys(right) if c not in right_keys]
+    left_cols = set(_all_keys(left))
+    taken = left_cols | set(extra)
+    new_names: Dict[Any, Any] = {}
+    for c in extra:
+        name, n = c, 2
+        if c in left_cols:
+            while name in taken:
+                name, n = f"{c}_{n}", n + 1
+            taken.add(name)
+            print(f"warning: both files have a column {c!r}; the one from {names[1]} is now "
+                  f"{name!r}.", file=sys.stderr)
+        new_names[c] = name
+
+    out: List[Row] = []
+    used: Dict[tuple, None] = {}
+    alone: Dict[tuple, None] = {}
+    matched = 0
+    for row in left:
+        k = key(row, 0)
+        found = partners.get(k, []) if k is not None else []
+        if found:
+            matched += 1
+            used[k] = None
+        elif k is None:
+            empty[0] += 1
+        else:
+            alone[k] = None
+        for other in found or ([{}] if how == "left" else []):
+            out.append({**row, **{new: other.get(c) for c, new in new_names.items()}})
+
+    rest = len(left) - matched
+    fate = "left out" if how == "inner" else "kept with empty columns"
+    print(f"join: {matched:,} of {_plural(len(left), 'row')} of {names[0]} found a partner in "
+          f"{names[1]}" + (f"; {rest:,} {fate}" if rest else "")
+          + f"; {_plural(len(out), 'row')} in the result.", file=sys.stderr)
+    unused = {k: None for k in partners if k not in used}
+    for i, keys in enumerate((alone, unused)):
+        if keys:
+            print(f"  {_plural(len(keys), 'key')} only in {names[i]}: {_key_list(keys)}", file=sys.stderr)
+        if empty[i]:
+            print(f"  {_plural(empty[i], 'row')} of {names[i]} without a key", file=sys.stderr)
+    several = {k: None for k in used if len(partners[k]) > 1}
+    if several:
+        print(f"  {_plural(len(several), 'key')} with several rows in {names[1]}, each gives a row "
+              f"of its own: {_key_list(several)}", file=sys.stderr)
+    return out
+
+
 # ── Writers ───────────────────────────────────────────────────────────────
 
 def _all_keys(rows: List[Row]) -> List[str]:
@@ -811,6 +950,7 @@ examples:
   transform.py big.csv --to ndjson --stream
   transform.py data.csv --to sql --batch 1000 -o seed.sql
   transform.py orders.csv --to csv --where "total>=100" --sort total:desc --select id,total
+  transform.py orders.csv --to csv --join customers.json --on customer_id=id --how left
         """,
     )
     p.add_argument("input", nargs="?", default="-",
@@ -853,6 +993,15 @@ examples:
                    help="Write only these columns, in this order, e.g. id,name")
     p.add_argument("--rename", metavar="OLD=NEW",
                    help="Rename columns, e.g. id=customer_id,zip=postcode")
+    p.add_argument("--join", metavar="FILE",
+                   help="Add the columns of a second file (any input format, known by its "
+                        "extension) where the key in --on is the same")
+    p.add_argument("--on", metavar="COLS",
+                   help="Key for --join, e.g. id, or customer_id=id if the second file names it "
+                        "differently; several with commas")
+    p.add_argument("--how", choices=["inner", "left"], default=None,
+                   help="--join: inner keeps rows with a partner (default), left keeps every row "
+                        "of the input")
     p.add_argument("--no-infer", action="store_true",
                    help="Keep all values as strings; skip type inference")
     p.add_argument("--stream", action="store_true",
@@ -866,10 +1015,33 @@ examples:
     return p
 
 
+def _read_other(path: str, args: argparse.Namespace, nulls: frozenset) -> tuple:
+    """The rows of the --join file, and whether their strings are cells without a type yet."""
+    try:
+        with open(path, "rb") as f:
+            f.read().decode("utf-8")
+        enc = "utf-8-sig"
+    except UnicodeDecodeError:
+        enc = args.encoding or "latin-1"
+    except OSError as e:
+        sys.exit(f"--join: cannot read {path}: {e.strerror}")
+    fmt = _detect_format(path)
+    if fmt in ("csv", "tsv"):
+        rows = read_csv(path, delimiter="\t" if fmt == "tsv" else args.delimiter,
+                        infer=False, encoding=enc)
+    else:
+        rows = {"json": read_json, "ndjson": read_ndjson, "yaml": read_yaml, "toml": read_toml,
+                "markdown": read_markdown}[fmt](path, encoding=enc)
+    if args.flatten:
+        rows = (flatten(r, sep=args.sep) for r in rows)
+    return list(rows), fmt in ("csv", "tsv", "markdown") and not args.no_infer
+
+
 def main() -> None:
     # Ensure UTF-8 output on Windows (avoids cp1252 encoding errors)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")  # messages quote the data
 
     args = _build_parser().parse_args()
 
@@ -896,6 +1068,16 @@ def main() -> None:
     rename = parse_rename(args.rename) if args.rename is not None else {}
     if sort and streaming:
         sys.exit("--sort needs all rows in memory; run it without --stream.")
+    if args.join is None and (args.on is not None or args.how):
+        sys.exit("--on and --how belong to --join FILE.")
+    if args.join is not None and args.on is None:
+        sys.exit("--join needs the key column: --on id, or --on customer_id=id.")
+    if args.join is not None and streaming:
+        sys.exit("--join needs all rows in memory; run it without --stream.")
+    on = parse_on(args.on) if args.join is not None else []
+    cells = infer and from_fmt in ("csv", "tsv", "markdown")
+    if args.join is not None:
+        infer = False  # join() decides the types, because the key's depends on both files
 
     # ── Read
     if from_fmt in ("csv", "tsv"):
@@ -930,6 +1112,11 @@ def main() -> None:
         rows_iter = explode(rows_iter, args.explode, sep=args.sep)
     if args.flatten:
         rows_iter = (flatten(r, sep=args.sep) for r in rows_iter)
+    if args.join is not None:
+        other, other_cells = _read_other(args.join, args, nulls)
+        names = (os.path.basename(src) if src else "the input", os.path.basename(args.join))
+        rows_iter = iter(join(list(rows_iter), other, on, args.how or "inner", nulls,
+                              (cells, other_cells), names))
     if where or sort or select or rename:
         rows_iter = shape(rows_iter, where, sort, select, rename, nulls)
 

@@ -188,21 +188,23 @@ done
 
 ---
 
-## 11. Join / Merge Two CSV Files (manual approach)
+## 11. Join Two Files
 
-`transform.py` does not perform joins natively. The recommended approach:
+**Scenario**: Orders hold a customer number, the names are in another file (any input format).
 
 ```bash
-# Step 1: Convert both to JSON
-python scripts/transform.py users.csv    --to json -o users.json
-python scripts/transform.py orders.csv   --to json -o orders.json
+# Orders with a known customer
+python scripts/transform.py orders.csv --to csv --join users.csv --on user_id=id
 
-# Step 2: Claude performs the join in Python (write a small script)
-# Then convert the merged result back:
-python scripts/transform.py merged.json --to csv
+# Every order, and then only those without a customer
+python scripts/transform.py orders.csv --to csv --join users.csv --on user_id=id --how left
+python scripts/transform.py orders.csv --to csv --join users.csv --on user_id=id --how left --where "name="
 ```
 
-Or load both into SQLite and use SQL:
+The report on stderr says which keys found no partner (the first ten and the count). For users without an
+order, swap the two files.
+
+For more than two files, or a full outer join, load them into SQLite and use SQL:
 ```bash
 python scripts/transform.py users.csv  --to sql --table users  -o setup.sql
 python scripts/transform.py orders.csv --to sql --table orders >> setup.sql
@@ -257,6 +259,7 @@ Alternatively, load into SQLite and pivot with SQL aggregation.
 | Flatten nested JSON | `transform.py` | `--flatten [--sep]` |
 | Explode array field | `transform.py` | `--explode FIELD` |
 | Filter, sort, select, rename | `transform.py` | `--where` `--sort` `--select` `--rename` |
+| Join a second file on a key | `transform.py` | `--join FILE --on COLS [--how left]` |
 | Large file (>100 MB) | `transform.py` | `--stream` (ndjson/csv out) |
 | Understand column types | `infer_schema.py` | `--output summary` |
 | Generate CREATE TABLE | `infer_schema.py` | `--output sql` |

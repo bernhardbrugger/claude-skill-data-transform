@@ -3,6 +3,8 @@ import io
 import json
 import os
 import pathlib
+import random
+import sqlite3
 import subprocess
 import sys
 
@@ -204,7 +206,6 @@ def test_sql_values_match_their_column_type():
 
 
 def test_sql_output_loads_into_sqlite():
-    import sqlite3
     rows = [{"id": 1, "zip": "01067", "ok": True, "d": "2024-01-31", "j": {"a": "it's"}},
             {"id": 2, "zip": 80331, "ok": False, "d": None, "j": None}]
     con = sqlite3.connect(":memory:")
@@ -777,6 +778,185 @@ def test_options_work_while_streaming_except_sort():
 def test_rows_that_are_not_objects_are_refused():
     r = run("--from", "json", "--to", "json", "--select", "a", stdin="[1, 2]")
     assert r.returncode != 0 and "named columns" in r.stderr and "Traceback" not in r.stderr
+
+
+# ── two files: --join, --on, --how ─────────────────────────────────────────
+
+JOIN_ORDERS = "order,customer_id,total\n1,7,120.50\n2,9,80\n3,7,15\n4,12,40\n5,,9.99\n"
+JOIN_CUSTOMERS = '[{"id": 7, "name": "Anna"}, {"id": 9, "name": "Ben"}, {"id": 10, "name": "Clara"}]'
+
+
+def join_files(tmp_path, left, right, *args, names=("a.csv", "b.csv")):
+    for name, text in zip(names, (left, right)):
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    return run(str(tmp_path / names[0]), "--join", str(tmp_path / names[1]), *args)
+
+
+def test_inner_join_csv_with_json_and_its_report(tmp_path):
+    r = join_files(tmp_path, JOIN_ORDERS, JOIN_CUSTOMERS, "--to", "csv", "--on", "customer_id=id",
+                   names=("orders.csv", "customers.json"))
+    assert r.returncode == 0, r.stderr
+    assert r.stdout == "order,customer_id,total,name\n1,7,120.5,Anna\n2,9,80,Ben\n3,7,15,Anna\n"
+    assert r.stderr.splitlines() == [
+        "join: 3 of 5 rows of orders.csv found a partner in customers.json; 2 left out; "
+        "3 rows in the result.",
+        "  1 key only in orders.csv: 12",
+        "  1 row of orders.csv without a key",
+        "  1 key only in customers.json: 10",
+    ]
+
+
+def test_left_join_keeps_every_row_of_the_input_in_order(tmp_path):
+    r = join_files(tmp_path, JOIN_ORDERS, JOIN_CUSTOMERS, "--to", "json", "--on", "customer_id=id",
+                   "--how", "left", names=("orders.csv", "customers.json"))
+    assert [(x["order"], x["name"]) for x in strict_json(r.stdout)] == [
+        (1, "Anna"), (2, "Ben"), (3, "Anna"), (4, None), (5, None)]
+    assert "2 kept with empty columns; 5 rows in the result" in r.stderr
+
+
+def test_join_piped_input(tmp_path):
+    f = tmp_path / "c.json"
+    f.write_text(JOIN_CUSTOMERS, encoding="utf-8")
+    r = run("--to", "csv", "--join", str(f), "--on", "customer_id=id", "--select", "order,name",
+            stdin=JOIN_ORDERS)
+    assert r.stdout == "order,name\n1,Anna\n2,Ben\n3,Anna\n"
+
+
+@pytest.mark.parametrize("left, right, expected", [
+    # Alone, the left column is numbers and the right one text (01067).
+    ("k,a\n80331,1\n10115,2\n", "k,b\n01067,x\n80331,y\n", ["80331"]),
+    ("k,a\n01067,1\n80331,2\n", "k,b\n80331,y\n", ["80331"]),
+    # Alone, NO is false; next to AT it is the country.
+    ("k,a\nNO,1\n", "k,b\nNO,x\nAT,y\n", ["NO"]),
+    ("k,a\n1,1\n", "k,b\ntrue,x\n", []),
+    ("k,a\n5,1\n", "k,b\n5.0,x\n", [5]),
+])
+def test_key_type_is_decided_over_both_files(tmp_path, left, right, expected):
+    r = join_files(tmp_path, left, right, "--to", "json", "--on", "k")
+    assert [x["k"] for x in strict_json(r.stdout)] == expected
+
+
+def test_csv_number_matches_json_text_and_a_float(tmp_path):
+    right = '[{"id": "5", "v": "text"}, {"id": 6.0, "v": "float"}]'
+    r = join_files(tmp_path, "id\n5\n6\n", right, "--to", "json", "--on", "id",
+                   names=("a.csv", "b.json"))
+    assert strict_json(r.stdout) == [{"id": "5", "v": "text"}, {"id": "6", "v": "float"}]
+
+
+def test_no_infer_keeps_text_and_still_matches(tmp_path):
+    r = join_files(tmp_path, "id,n\n5,1.50\n,2\n", "id,m\n5,2.50\n,3\n", "--to", "json", "--on", "id",
+                   "--no-infer")
+    assert strict_json(r.stdout) == [{"id": "5", "n": "1.50", "m": "2.50"}]
+
+
+def test_empty_keys_never_match_each_other(tmp_path):
+    r = join_files(tmp_path, "k,a\n,1\nN/A,2\n3,3\n", "k,b\n,x\n3,y\n", "--to", "json", "--on", "k")
+    assert strict_json(r.stdout) == [{"k": 3, "a": 3, "b": "y"}]
+    assert "2 rows of a.csv without a key" in r.stderr and "1 row of b.csv without a key" in r.stderr
+
+
+def test_same_column_name_in_both_files_overwrites_nothing(tmp_path):
+    r = join_files(tmp_path, "id,name,name_2\n1,l,m\n", "ref,name,id\n1,r,99\n", "--to", "json",
+                   "--on", "id=ref")
+    assert strict_json(r.stdout) == [
+        {"id": 1, "name": "l", "name_2": "m", "name_3": "r", "id_2": 99}]
+    assert "both files have a column 'name'" in r.stderr and "'name_3'" in r.stderr
+
+
+def test_a_renamed_column_does_not_hit_another_column_of_the_same_file(tmp_path):
+    r = join_files(tmp_path, "id,name\n1,l\n", "id,name,name_2\n1,r,s\n", "--to", "json", "--on", "id")
+    assert strict_json(r.stdout) == [{"id": 1, "name": "l", "name_3": "r", "name_2": "s"}]
+
+
+def test_several_partners_give_several_rows_and_are_reported(tmp_path):
+    r = join_files(tmp_path, "id\n1\n2\n", "id,v\n1,x\n1,y\n2,z\n", "--to", "csv", "--on", "id")
+    assert r.stdout == "id,v\n1,x\n1,y\n2,z\n"
+    assert "1 key with several rows in b.csv" in r.stderr
+
+
+def test_a_right_column_that_only_some_rows_have_is_in_every_row(tmp_path):
+    r = join_files(tmp_path, '[{"id": 1}, {"id": 2}]', '[{"id": 1}, {"id": 2, "v": 5}]', "--to", "json",
+                   "--on", "id", names=("a.json", "b.json"))
+    assert strict_json(r.stdout) == [{"id": 1, "v": None}, {"id": 2, "v": 5}]
+
+
+def test_long_key_lists_are_cut_and_counted(tmp_path):
+    left = "id\n" + "".join(f"{i}\n" for i in range(1, 14))
+    r = join_files(tmp_path, left, "id,v\n1,x\n", "--to", "csv", "--on", "id")
+    assert "12 keys only in a.csv: 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 and 2 more" in r.stderr
+
+
+def test_the_report_keeps_umlauts_and_shows_stray_blanks(tmp_path):
+    r = join_files(tmp_path, "city,a\nZürich ,1\n", "city,b\nZürich,2\n", "--to", "csv", "--on", "city")
+    assert '"Zürich "' in r.stderr and '"Zürich"' in r.stderr
+
+
+def test_filter_sort_and_select_use_the_joined_columns(tmp_path):
+    r = join_files(tmp_path, JOIN_ORDERS, JOIN_CUSTOMERS, "--to", "csv", "--on", "customer_id=id",
+                   "--how", "left", "--where", "name!=Ben", "--where", "name!=", "--sort", "total",
+                   "--select", "name,total", "--rename", "name=customer", names=("a.csv", "c.json"))
+    assert r.stdout == "customer,total\nAnna,15\nAnna,120.5\n"
+
+
+def test_flatten_reaches_a_nested_key_in_either_file(tmp_path):
+    left = '[{"n": 1, "user": {"id": 7}}]'
+    right = '[{"ref": {"id": 7}, "v": "x"}]'
+    names = ("a.json", "b.json")
+    r = join_files(tmp_path, left, right, "--to", "json", "--flatten", "--on", "user__id=ref__id", names=names)
+    assert strict_json(r.stdout) == [{"n": 1, "user__id": 7, "v": "x"}]
+    r = join_files(tmp_path, left, right, "--to", "json", "--on", "user=ref", names=names)
+    assert r.returncode != 0 and r.stdout == "" and "--flatten" in r.stderr
+
+
+def test_encoding_is_only_used_for_a_join_file_that_is_not_utf8(tmp_path):
+    left, utf8, cp = tmp_path / "a.csv", tmp_path / "u.csv", tmp_path / "w.csv"
+    left.write_bytes("id\n1\n".encode("cp1252"))
+    utf8.write_bytes("id,p\n1,5 €\n".encode("utf-8"))
+    cp.write_bytes("id,p\n1,5 €\n".encode("cp1252"))
+    for other in (utf8, cp):
+        r = run(str(left), "--to", "csv", "--encoding", "cp1252", "--join", str(other), "--on", "id")
+        assert r.stdout == "id,p\n1,5 €\n"
+
+
+@pytest.mark.parametrize("args, message", [
+    (["--on", "nope"], "no column named 'nope' in a.csv"),
+    (["--on", "id=nope"], "no column named 'nope' in b.csv"),
+    (["--on", "id="], "expected COLUMN"),
+    ([], "--join needs the key column"),
+    (["--on", "id", "--stream"], "without --stream"),
+    (["--on", "id", "--join", "missing.csv"], "cannot read missing.csv"),
+])
+def test_wrong_join_options_write_nothing(tmp_path, args, message):
+    r = join_files(tmp_path, "id,a\n1,2\n", "id,b\n1,3\n", "--to", "csv", *args)
+    assert r.returncode != 0 and r.stdout == ""
+    assert message in r.stderr and "Traceback" not in r.stderr
+
+
+def test_on_without_join_is_refused():
+    r = run("--to", "csv", "--on", "id", stdin="id\n1\n")
+    assert r.returncode != 0 and "belong to --join" in r.stderr
+
+
+@pytest.mark.parametrize("how", ["inner", "left"])
+def test_join_gives_the_same_rows_as_sqlite(how):
+    rng = random.Random(7)
+    sizes = []
+    for _ in range(60):
+        def rows(value):
+            return [{"k": rng.choice([None, 1, 2, 3, 4]), "c": rng.choice(["x", "y", None]), value: i}
+                    for i in range(rng.randrange(1, 9))]
+        left, right = rows("a"), rows("b")
+        db = sqlite3.connect(":memory:")
+        for table, value, data in (("l", "a", left), ("r", "b", right)):
+            db.execute(f"CREATE TABLE {table} (k INTEGER, c TEXT, {value} INTEGER)")
+            db.executemany(f"INSERT INTO {table} VALUES (:k, :c, :{value})", data)
+        expected = db.execute(f"SELECT l.k, l.c, l.a, r.b FROM l {how} JOIN r "
+                              "ON l.k = r.k AND l.c = r.c ORDER BY l.a, r.b").fetchall()
+        db.close()
+        got = t.join(left, right, [("k", "k"), ("c", "c")], how, NULLS)
+        assert [tuple(r.values()) for r in got] == expected
+        sizes.append(len(expected))
+    assert max(sizes) > 5  # the random files do share keys
 
 
 # ── input formats and the format table ─────────────────────────────────────

@@ -74,6 +74,7 @@ This Claude Code skill gives Claude two powerful Python scripts and expert knowl
 | "Flatten this nested JSON and export to CSV" | Runs `transform.py api.json --to csv --flatten` |
 | "What columns and types are in my data file?" | Runs `infer_schema.py data.csv --output summary` |
 | "Generate a CREATE TABLE for this CSV" | Runs `infer_schema.py data.csv --output sql` |
+| "Add the customer names to these orders" | Runs `transform.py orders.csv --to csv --join customers.csv --on customer_id=id` |
 | "Make this a markdown table" | Runs `transform.py data.csv --to markdown` |
 
 **No external dependencies for CSV, TSV, JSON and NDJSON.** Pure Python 3.8+ stdlib; reading YAML needs `pip install pyyaml`, and reading TOML on Python 3.8–3.10 needs `pip install tomli`.
@@ -173,6 +174,37 @@ python transform.py orders.csv --to markdown --where "city~wien"
 ```
 Put a `--where` condition in quotes, because the shell reads `>` and `<` as redirection. Several conditions must all match. Numbers compare as numbers and ISO dates by day. A comparison that makes no sense (`zip>50000` when the ZIP codes are text) stops with a message instead of leaving rows out, and so does a column name that does not exist.
 
+### Join two files
+```bash
+# Add the customer columns to each order; the key has another name in the second file
+python transform.py orders.csv --to csv --join customers.json --on customer_id=id
+
+# Keep orders without a customer too (their new columns stay empty); a key of two columns
+python transform.py orders.csv --to csv --join prices.csv --on sku,country --how left
+```
+With the five orders and three customers below, the first command prints the joined rows and, on stderr, what found no partner:
+
+```
+$ cat orders.csv              $ cat customers.json
+order,customer_id,total       [{"id": 7, "name": "Anna"},
+1,7,120.50                     {"id": 9, "name": "Ben"},
+2,9,80                         {"id": 10, "name": "Clara"}]
+3,7,15
+4,12,40
+5,,9.99
+
+order,customer_id,total,name
+1,7,120.5,Anna
+2,9,80,Ben
+3,7,15,Anna
+
+join: 3 of 5 rows of orders.csv found a partner in customers.json; 2 left out; 3 rows in the result.
+  1 key only in orders.csv: 12
+  1 row of orders.csv without a key
+  1 key only in customers.json: 10
+```
+The two files may have different formats. The type of the key is decided over both files, so the ZIP code `80331` matches even if only one file also holds `01067`. An empty key matches nothing. A key that occurs several times in the second file gives one row each, and the report says so. A column name that both files use gets a number (`name_2`) and a warning. Limits: keys must be equal, including case and blanks (text keys are in quotes in the report, so a stray blank shows); both files are read into memory (no `--stream`); the second file needs a header line and an extension that tells its format.
+
 ### Schema inference
 ```bash
 # Human-readable column summary
@@ -227,6 +259,7 @@ usage: transform.py [-h] --to FORMAT [--from FORMAT] [--table NAME]
                     [--md-table N] [--null-values LIST] [--flatten] [--sep SEP]
                     [--explode FIELD] [--where COND] [--sort COLS]
                     [--select COLS] [--rename OLD=NEW]
+                    [--join FILE] [--on COLS] [--how inner|left]
                     [--no-infer] [--stream] [--pretty]
                     [--encoding ENC] [-o FILE]
                     [input]
@@ -243,6 +276,9 @@ Key flags:
   --sort         Sort by columns: total:desc,name (empty values last; not with --stream)
   --select       Write only these columns, in this order
   --rename       Rename columns: old=new,old2=new2
+  --join         Add the columns of a second file where the key is the same
+  --on           Key for --join: id, or customer_id=id; several with commas
+  --how          inner: rows with a partner (default); left: every row of the input
   --null-values  Extra null strings, comma-separated
   --no-infer     Keep all values as strings
   --stream       Write rows as they are read (CSV/TSV/NDJSON output; JSON/YAML/TOML/Markdown input is still read whole)

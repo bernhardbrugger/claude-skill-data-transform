@@ -5,7 +5,7 @@ description: >
   "turn JSON into a table", "flatten nested JSON", "convert to YAML", "generate INSERT statements",
   "parse and reshape data", "normalize my CSV", "export data as markdown table", "convert
   spreadsheet data", "transform my data format", "change file format", "convert NDJSON to CSV",
-  "explode array field", "filter / sort these rows", "keep only these columns", "rename the columns", or mentions converting between data formats like CSV, JSON, SQL, YAML,
+  "explode array field", "filter / sort these rows", "keep only these columns", "rename the columns", "join / merge these two files", "look up the names from the other file", or mentions converting between data formats like CSV, JSON, SQL, YAML,
   TSV, Markdown tables, TOML, or NDJSON. Also use this skill when the user asks to
   "infer schema from data", "detect column types", "what columns are in this file",
   "generate CREATE TABLE from my data", "find null values", or "validate data structure".
@@ -39,6 +39,9 @@ python scripts/transform.py orders.json --to csv --explode items
 
 # Pick rows and columns (filter, sort, select, rename; always quote --where)
 python scripts/transform.py orders.csv --to csv --where "total>=100" --sort total:desc --select id,total
+
+# Join a second file on a key (reports on stderr which keys found no partner)
+python scripts/transform.py orders.csv --to csv --join customers.json --on customer_id=id
 
 # Understand your data first
 python scripts/infer_schema.py data.csv --output summary
@@ -81,6 +84,9 @@ cat records.ndjson | python scripts/transform.py --from ndjson --to csv
 | `--sort COLS` | — | Sort by columns, e.g. `total:desc,name`. Empty values come last. Not with `--stream` |
 | `--select COLS` | all | Write only these columns, in this order; a column that a row lacks is null |
 | `--rename OLD=NEW` | — | Rename columns, e.g. `id=order,zip=postcode` |
+| `--join FILE` | — | Add the columns of a second file (any input format, known by its extension) where the key is the same. Not with `--stream` |
+| `--on COLS` | — | Key for `--join`: `id`, or `customer_id=id` if the second file names it differently; several with commas |
+| `--how` | `inner` | `inner` keeps rows with a partner, `left` keeps every row of the input |
 | `--no-infer` | false | Keep all values as strings (skip type inference) |
 | `--stream` | false | Write rows as they are read (CSV/TSV/NDJSON output). CSV/TSV/NDJSON input is read row by row; JSON/YAML/TOML/Markdown input is still parsed whole. CSV columns come from the first row (a warning lists columns dropped later) |
 | `--pretty` | false | Pretty-print JSON output |
@@ -138,6 +144,14 @@ Quote conditions (`--where "total>=100"`): an unquoted `>` writes a file. A row 
 matches `<` or `>`. Text and numbers are not compared by `<` or `>`: the run stops with a message. To compare a
 text column of equal length such as ZIP codes, quote the value inside the condition: `--where 'zip>="50000"'`.
 A name that contains a comma goes in double quotes: `--select '"last, first",id'`.
+
+**Joining two files** — read the report on stderr and tell the user about it: how many rows found a
+partner, which keys exist in only one file, and keys with several partners (these multiply rows, so sums over
+the input's columns are too high afterwards). Keys must be equal including case and blanks; the key's type is
+decided over both files. The join runs after `--explode` and `--flatten` and before `--where`, `--sort`,
+`--select` and `--rename`, which can use the joined columns. `--flatten`, `--delimiter`, `--null-values` and
+`--no-infer` apply to both files, `--encoding` to the second one only if it is not UTF-8; `--from`,
+`--no-header`, `--md-table` and `--explode` apply to the first file only.
 
 **TOML config files** — a file with only `[[record]]` tables gives one row per table. Any other
 document is one row; use `--explode server` to get one row per `[[server]]`.
