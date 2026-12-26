@@ -959,6 +959,207 @@ def test_join_gives_the_same_rows_as_sqlite(how):
     assert max(sizes) > 5  # the random files do share keys
 
 
+# ── one file per value: --split ────────────────────────────────────────────
+
+def split_file(tmp_path, text, *args, name="in.csv", to="csv", column="k"):
+    """Run --split on `text`; returns the process and the folder it was told to write to."""
+    f = tmp_path / name
+    f.write_text(text, encoding="utf-8")
+    out = tmp_path / "out"
+    return run(str(f), "--to", to, "--split", column, "-o", str(out), *args), out
+
+
+def contents(folder):
+    return {f.name: f.read_text(encoding="utf-8") for f in folder.iterdir()}
+
+
+def test_split_writes_one_file_per_value_and_reports_them(tmp_path):
+    r, out = split_file(tmp_path, "id,country\n1,AT\n2,DE\n3,AT\n4,\n", column="country")
+    assert r.returncode == 0, r.stderr
+    assert r.stdout == ""
+    assert contents(out) == {"AT.csv": "id,country\n1,AT\n3,AT\n", "DE.csv": "id,country\n2,DE\n",
+                             "_empty.csv": "id,country\n4,\n"}
+    assert r.stderr.splitlines() == [
+        f"split: 4 rows by 'country' into 3 files in {out}",
+        "  AT.csv: 2 rows", "  DE.csv: 1 row", "  _empty.csv: 1 row  (no value)"]
+
+
+@pytest.mark.parametrize("value, stem", [
+    ("AT", "AT"), ("Zürich", "Zürich"), ("New York", "New York"), ("v1.2", "v1.2"), ("東京", "東京"),
+    ("A/B", "A_B"), ("A\\B", "A_B"), ("../../etc/passwd", "_._.._etc_passwd"), ("C:\\x", "C__x"),
+    ("a<b>c:d\"e|f?g*h", "a_b_c_d_e_f_g_h"), ("a\nb\tc\0d", "a_b_c_d"),
+    ("..", "_"), (".", "_"), ("...", "_"), (".hidden", "_hidden"), ("-rf", "_rf"), ("-5", "_5"),
+    ("end.", "end"), (" x ", "x"), ("   ", "_"),
+    ("CON", "_CON"), ("nul", "_nul"), ("com1.txt", "_com1.txt"), ("LPT9", "_LPT9"), ("COM¹", "_COM¹"),
+    ("aux .x", "_aux .x"), ("CONTI", "CONTI"), ("com10", "com10"),
+    ("safe\u202egpj", "safe_gpj"), ("\ud800", "_"),
+    ("Zu\u0308rich", "Zürich"),
+    ("x" * 300, "x" * 100), ("😀" * 100, "😀" * 50), ("x" * 99 + ". y", "x" * 99),
+])
+def test_a_value_becomes_a_name_every_system_can_store(tmp_path, value, stem):
+    assert t._file_stem(value) == stem
+    path = tmp_path / (stem + ".csv")
+    path.write_text("ok", encoding="utf-8")
+    assert [f.name for f in tmp_path.iterdir()] == [path.name]
+
+
+@pytest.mark.parametrize("values, names", [
+    (["AT", "at", "At"], ["AT", "at_2", "At_3"]),
+    (["AT", "at", "at_2"], ["AT", "at_3", "at_2"]),
+    (["A/B", "A_B", "A:B"], ["A_B_2", "A_B", "A_B_3"]),
+    ([None, "_empty"], ["_empty_2", "_empty"]),
+    (["Zu\u0308rich", "Zürich", "ZÜRICH"], ["Zürich_2", "Zürich", "ZÜRICH_3"]),
+    (["x" * 100 + "a", "x" * 100 + "b"], ["x" * 100, "x" * 100 + "_2"]),
+])
+def test_two_values_never_share_a_file(values, names):
+    assert list(map(t.split_names(values).get, values)) == names
+
+
+def test_odd_values_reach_the_disk_and_the_report_names_them(tmp_path):
+    rows = [{"k": v, "n": i} for i, v in enumerate(["at", "AT", "a/b", "../up", None, "", "NUL"])]
+    r, out = split_file(tmp_path, json.dumps(rows), to="json", name="in.json")
+    assert r.returncode == 0, r.stderr
+    got = {name: [x["n"] for x in strict_json(text)] for name, text in contents(out).items()}
+    assert got == {"at.json": [0], "AT_2.json": [1], "a_b.json": [2], "_._up.json": [3],
+                   "_empty.json": [4, 5], "_NUL.json": [6]}
+    assert sorted(f.name for f in tmp_path.iterdir()) == ["in.json", "out"]
+    assert '  AT_2.json: 1 row  value "AT"' in r.stderr and '  a_b.json: 1 row  value "a/b"' in r.stderr
+
+
+def test_split_overwrites_nothing_without_the_flag(tmp_path):
+    r, out = split_file(tmp_path, "k,v\na,1\nb,2\n")
+    (out / "a.csv").unlink()
+    (out / "b.csv").write_text("mine", encoding="utf-8")
+    (out / "old.csv").write_text("old", encoding="utf-8")
+    r, _ = split_file(tmp_path, "k,v\na,3\nb,4\n")
+    assert r.returncode != 0 and "1 file already in" in r.stderr and "b.csv" in r.stderr
+    assert contents(out) == {"b.csv": "mine", "old.csv": "old"}  # not even the free name was used
+    r, _ = split_file(tmp_path, "k,v\na,3\nb,4\n", "--overwrite")
+    assert r.returncode == 0, r.stderr
+    assert contents(out) == {"a.csv": "k,v\na,3\n", "b.csv": "k,v\nb,4\n", "old.csv": "old"}
+    assert "also holds 1 other .csv file that this run did not write" in r.stderr
+
+
+def test_split_never_replaces_an_input_file(tmp_path):
+    for name, other in (("a.csv", "x.csv"), ("x.csv", "a.csv")):
+        (tmp_path / name).write_text("k,v\na,1\n", encoding="utf-8")
+        (tmp_path / other).write_text("k,w\na,2\n", encoding="utf-8")
+        before = contents(tmp_path)
+        r = run(str(tmp_path / name), "--to", "csv", "--join", str(tmp_path / other), "--on", "k",
+                "--split", "k", "-o", str(tmp_path), "--overwrite")
+        assert r.returncode != 0 and "is an input file" in r.stderr
+        assert contents(tmp_path) == before
+
+
+def test_split_by_a_column_that_is_filtered_dropped_or_renamed(tmp_path):
+    r, out = split_file(tmp_path, "k,v\na,1\nb,2\na,3\nc,9\n", "--where", "v<9", "--sort", "v:desc",
+                        "--select", "v", "--rename", "v=n")
+    assert r.returncode == 0, r.stderr
+    assert contents(out) == {"a.csv": "n\n3\n1\n", "b.csv": "n\n2\n"}
+    r, out = split_file(tmp_path, "k,v\na,1\n", "--rename", "k=new", "--overwrite")
+    assert contents(out)["a.csv"] == "new,v\na,1\n"
+
+
+def test_split_by_a_joined_and_a_flattened_column(tmp_path):
+    (tmp_path / "c.json").write_text('[{"id": 1, "at": {"city": "Graz"}}]', encoding="utf-8")
+    r, out = split_file(tmp_path, "id,v\n1,5\n", "--join", str(tmp_path / "c.json"), "--on", "id",
+                        "--flatten", column="at__city")
+    assert contents(out) == {"Graz.csv": "id,v,at__city\n1,5,Graz\n"}, r.stderr
+
+
+def test_types_and_columns_are_the_same_in_every_file(tmp_path):
+    # Alone, b's zip would be a number, its total an integer and its note missing.
+    text = "k,zip,total,note\na,01067,1.5,x\nb,80331,2,\n"
+    r, out = split_file(tmp_path, text, to="json")
+    assert strict_json(contents(out)["b.json"]) == [{"k": "b", "zip": "80331", "total": 2, "note": None}]
+    r, out = split_file(tmp_path, text, "--dialect", "postgres", to="sql")
+    heads = [c.split(";")[0] for n, c in contents(out).items() if n.endswith(".sql")]
+    assert len(heads) == 2 and heads[0] == heads[1] and '"total" DOUBLE PRECISION' in heads[0]
+    rows = '[{"k": "a", "x": 1}, {"k": "b", "y": 2}]'
+    for to, name, header in (("csv", "b.csv", "k,x,y"), ("markdown", "b.md", "| k | x | y |")):
+        r, out = split_file(tmp_path, rows, to=to, name="in.json")
+        assert contents(out)[name].splitlines()[0] == header
+
+
+def test_split_sql_files_load_into_one_table_like_the_unsplit_output(tmp_path):
+    rng = random.Random(3)
+    text = "k,n,s\n" + "".join(f"{rng.choice(['AT', 'at', 'x/y', '', 'NUL'])},{rng.choice([1, 2.5, ''])},"
+                               f"{rng.choice(['01', '7', ''])}\n" for _ in range(200))
+    r, out = split_file(tmp_path, text, to="sql")
+    assert r.returncode == 0, r.stderr
+
+    def load(*scripts):
+        db = sqlite3.connect(":memory:")
+        for script in scripts:
+            db.executescript(script)
+        rows = db.execute("SELECT k, n, s, typeof(n), typeof(s) FROM data").fetchall()
+        db.close()
+        return sorted(rows, key=repr)
+
+    files = contents(out)
+    assert len(files) == 5
+    assert load(*files.values()) == load(run(str(tmp_path / "in.csv"), "--to", "sql").stdout)
+
+
+@pytest.mark.parametrize("to, ext", [("tsv", "tsv"), ("json", "json"), ("ndjson", "ndjson"), ("sql", "sql"),
+                                     ("yaml", "yaml"), ("markdown", "md"), ("md", "md"), ("toml", "toml")])
+def test_split_works_for_every_output_format(tmp_path, to, ext):
+    r, out = split_file(tmp_path, "k,v\na,1\nb,2\n", to=to)
+    assert r.returncode == 0, r.stderr
+    files = contents(out)
+    assert sorted(files) == [f"a.{ext}", f"b.{ext}"]
+    single = run("--to", to, stdin="k,v\na,1\n").stdout
+    assert files[f"a.{ext}"] == single
+
+
+def test_equal_numbers_are_one_file_and_booleans_are_not_numbers(tmp_path):
+    r, out = split_file(tmp_path, '[{"k": 1}, {"k": 1.0}, {"k": "1"}, {"k": true}]', to="ndjson",
+                        name="in.json")
+    assert contents(out) == {"1.ndjson": '{"k": 1}\n{"k": 1.0}\n{"k": "1"}\n', "true.ndjson": '{"k": true}\n'}
+
+
+def test_too_many_values_stop_before_writing(tmp_path):
+    text = "k\n" + "".join(f"{i}\n" for i in range(1001))
+    r, out = split_file(tmp_path, text)
+    assert r.returncode != 0 and "1,001 different values" in r.stderr and not out.exists()
+    r, out = split_file(tmp_path, "k\n1\n2\n3\n", "--max-files", "2")
+    assert r.returncode != 0 and not out.exists()
+    r, out = split_file(tmp_path, "k\n1\n2\n3\n", "--max-files", "3")
+    assert r.returncode == 0 and len(contents(out)) == 3
+
+
+def test_a_long_report_is_cut_but_shows_changed_names(tmp_path):
+    r, _ = split_file(tmp_path, "k\n" + "".join(f"v{i}\n" for i in range(30)) + "a/b\n")
+    lines = r.stderr.splitlines()
+    assert len(lines) == 22 and lines[1] == '  a_b.csv: 1 row  value "a/b"' and lines[-1] == "  and 11 more"
+
+
+def test_split_without_rows_writes_nothing(tmp_path):
+    r, out = split_file(tmp_path, "k,v\na,1\n", "--where", "v>5")
+    assert r.returncode == 0 and "no file was written" in r.stderr and not out.exists()
+
+
+@pytest.mark.parametrize("args, message", [
+    (["--split", "nope", "-o", "OUT"], "No column named 'nope'"),
+    (["--split", "k"], "with -o"),
+    (["--split", "k", "-o", "OUT", "--stream"], "without --stream"),
+    (["--split", "k", "-o", "FILE"], "must be a folder"),
+    (["--overwrite", "-o", "OUT"], "belong to --split"),
+    (["--max-files", "5"], "belong to --split"),
+])
+def test_wrong_split_options_write_nothing(tmp_path, args, message):
+    (tmp_path / "FILE").write_text("mine", encoding="utf-8")
+    args = [str(tmp_path / a) if a in ("OUT", "FILE") else a for a in args]
+    r = run("--to", "csv", *args, stdin="k,v\na,1\n")
+    assert r.returncode != 0 and r.stdout == "" and message in r.stderr and "Traceback" not in r.stderr
+    assert contents(tmp_path) == {"FILE": "mine"}
+
+
+def test_split_by_nested_data_is_refused(tmp_path):
+    r, out = split_file(tmp_path, '[{"k": {"a": 1}}]', to="json", name="in.json")
+    assert r.returncode != 0 and "--flatten" in r.stderr and not out.exists()
+
+
 # ── input formats and the format table ─────────────────────────────────────
 
 SAMPLES = {

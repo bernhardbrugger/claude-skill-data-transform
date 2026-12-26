@@ -260,6 +260,7 @@ Alternatively, load into SQLite and pivot with SQL aggregation.
 | Explode array field | `transform.py` | `--explode FIELD` |
 | Filter, sort, select, rename | `transform.py` | `--where` `--sort` `--select` `--rename` |
 | Join a second file on a key | `transform.py` | `--join FILE --on COLS [--how left]` |
+| One file per value of a column | `transform.py` | `--split COL -o FOLDER [--overwrite]` |
 | Large file (>100 MB) | `transform.py` | `--stream` (ndjson/csv out) |
 | Understand column types | `infer_schema.py` | `--output summary` |
 | Generate CREATE TABLE | `infer_schema.py` | `--output sql` |

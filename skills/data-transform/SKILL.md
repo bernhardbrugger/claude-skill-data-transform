@@ -5,7 +5,7 @@ description: >
   "turn JSON into a table", "flatten nested JSON", "convert to YAML", "generate INSERT statements",
   "parse and reshape data", "normalize my CSV", "export data as markdown table", "convert
   spreadsheet data", "transform my data format", "change file format", "convert NDJSON to CSV",
-  "explode array field", "filter / sort these rows", "keep only these columns", "rename the columns", "join / merge these two files", "look up the names from the other file", or mentions converting between data formats like CSV, JSON, SQL, YAML,
+  "explode array field", "filter / sort these rows", "keep only these columns", "rename the columns", "join / merge these two files", "look up the names from the other file", "split this file by country", "one file per customer", or mentions converting between data formats like CSV, JSON, SQL, YAML,
   TSV, Markdown tables, TOML, or NDJSON. Also use this skill when the user asks to
   "infer schema from data", "detect column types", "what columns are in this file",
   "generate CREATE TABLE from my data", "find null values", or "validate data structure".
@@ -42,6 +42,9 @@ python scripts/transform.py orders.csv --to csv --where "total>=100" --sort tota
 
 # Join a second file on a key (reports on stderr which keys found no partner)
 python scripts/transform.py orders.csv --to csv --join customers.json --on customer_id=id
+
+# One file per value of a column, into a folder (reports on stderr which file holds what)
+python scripts/transform.py orders.csv --to csv --split country -o by-country
 
 # Understand your data first
 python scripts/infer_schema.py data.csv --output summary
@@ -87,11 +90,14 @@ cat records.ndjson | python scripts/transform.py --from ndjson --to csv
 | `--join FILE` | — | Add the columns of a second file (any input format, known by its extension) where the key is the same. Not with `--stream` |
 | `--on COLS` | — | Key for `--join`: `id`, or `customer_id=id` if the second file names it differently; several with commas |
 | `--how` | `inner` | `inner` keeps rows with a partner, `left` keeps every row of the input |
+| `--split COL` | — | Write one file per value of this column into the folder given with `-o`. Not with `--stream` |
+| `--overwrite` | false | With `--split`: replace files that are already in the folder |
+| `--max-files N` | `1000` | With `--split`: stop before writing if there would be more files |
 | `--no-infer` | false | Keep all values as strings (skip type inference) |
 | `--stream` | false | Write rows as they are read (CSV/TSV/NDJSON output). CSV/TSV/NDJSON input is read row by row; JSON/YAML/TOML/Markdown input is still parsed whole. CSV columns come from the first row (a warning lists columns dropped later) |
 | `--pretty` | false | Pretty-print JSON output |
 | `--encoding` | auto | Force input encoding (e.g. `latin-1`, `cp1252`) |
-| `-o FILE` | stdout | Write output to file instead of stdout |
+| `-o FILE` | stdout | Write output to file instead of stdout; with `--split` the folder |
 
 ## Key Options: infer_schema.py
 
@@ -152,6 +158,12 @@ decided over both files. The join runs after `--explode` and `--flatten` and bef
 `--select` and `--rename`, which can use the joined columns. `--flatten`, `--delimiter`, `--null-values` and
 `--no-infer` apply to both files, `--encoding` to the second one only if it is not UTF-8; `--from`,
 `--no-header`, `--md-table` and `--explode` apply to the first file only.
+
+**One file per value** — `--split` runs last and takes the column's name before `--rename`; the column may be
+missing from `--select`. Read the report on stderr and tell the user which files are not called like their value
+(`a/b` is in `a_b.csv`, `at` in `at_2.csv` next to `AT.csv`) and that rows without a value are in `_empty`. If the
+run stops because files are already there, ask before passing `--overwrite`, or use a new folder. Values are the
+converted ones: the default null list turns `NA` (Namibia) into an empty value; pass `--null-values ""` for country codes.
 
 **TOML config files** — a file with only `[[record]]` tables gives one row per table. Any other
 document is one row; use `--explode server` to get one row per `[[server]]`.

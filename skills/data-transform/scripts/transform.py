@@ -28,6 +28,7 @@ Usage:
   python transform.py data.csv --to sql -o seed.sql
   python transform.py orders.csv --to csv --where "total>=100" --sort total:desc --select id,total
   python transform.py orders.csv --to csv --join customers.json --on customer_id=id
+  python transform.py orders.csv --to csv --split country -o by-country/
 """
 
 import argparse
@@ -40,7 +41,8 @@ import operator
 import os
 import re
 import sys
-from typing import Any, Dict, Iterator, List, Optional
+import unicodedata
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 # ── Optional dependencies ──────────────────────────────────────────────────
 
@@ -549,9 +551,11 @@ def _rename_row(row: Row, names: Dict[str, str]) -> Row:
 
 
 def shape(rows: Iterator[Row], where: List[tuple], sort: List[tuple], select: List[str],
-          rename: Dict[str, str], nulls: frozenset) -> Iterator[Row]:
+          rename: Dict[str, str], nulls: frozenset, split: Optional[str] = None,
+          split_values: Optional[List[Any]] = None) -> Iterator[Row]:
     """Filter, sort, select, rename, in this order, so every option but the last step uses the
-    names of the input and a filter may use a column that is not selected."""
+    names of the input and a filter may use a column that is not selected. The same goes for the
+    column `split`: its value of every row that comes out is appended to `split_values`."""
     not_selected = [c for c in rename if select and c not in select]
     if not_selected:
         sys.exit(f"--rename: {', '.join(not_selected)} is not in --select.")
@@ -562,7 +566,7 @@ def shape(rows: Iterator[Row], where: List[tuple], sort: List[tuple], select: Li
         nonlocal kept
         for row in rows:
             if not isinstance(row, dict):
-                sys.exit("--where, --sort, --select and --rename need rows with named columns; "
+                sys.exit("--where, --sort, --select, --rename and --split need rows with named columns; "
                          f"the input holds {row!r}.")
             seen.update(dict.fromkeys(row))
             if all(matches(row.get(c), c, op, v, nulls) for c, op, v in where):
@@ -570,6 +574,8 @@ def shape(rows: Iterator[Row], where: List[tuple], sort: List[tuple], select: Li
                 yield row
 
     for row in (sort_rows(list(filtered()), sort) if sort else filtered()):
+        if split is not None and split_values is not None:
+            split_values.append(row.get(split))
         if select:
             # A column that this row lacks is null: every row has the same columns in this order.
             row = {c: row.get(c) for c in select}
@@ -578,6 +584,8 @@ def shape(rows: Iterator[Row], where: List[tuple], sort: List[tuple], select: Li
     # Rows may differ in their columns, so a name is only known to be wrong at the end. Without
     # --stream nothing has been written by then.
     wanted = [c for c, _, _ in where] + [c for c, _ in sort] + select + list(rename)
+    if split is not None:
+        wanted.append(split)
     unknown = [c for c in dict.fromkeys(wanted) if c not in seen]
     if seen and unknown:
         sys.exit(f"No column named {', '.join(map(repr, unknown))}. "
@@ -724,6 +732,120 @@ def join(left: List[Row], right: List[Row], on: List[tuple], how: str, nulls: fr
     return out
 
 
+# ── One file per value: --split ───────────────────────────────────────────
+
+_EXTENSIONS = {"markdown": "md"}  # every other output format is its own extension
+_MAX_FILES = 1000
+
+# Names that Windows keeps for devices, with any extension: writing to NUL.csv loses the data.
+_DEVICE_RE = re.compile(r"^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³])\s*(?:\.|$)",
+                        re.IGNORECASE)
+
+
+def _file_stem(text: str) -> str:
+    """`text` as a file name (without extension) that every common system can store. What cannot
+    be in a name becomes "_": path separators and other characters Windows forbids, control and
+    invisible characters, a dot or "-" at the start (hidden file; read as an option by rm *)."""
+    s = "".join("_" if ch in '<>:"/\\|?*' or unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp")
+                else ch for ch in unicodedata.normalize("NFC", text))
+    s = re.sub(r"^[.-]", "_", s.strip())
+    s = s[:100].encode("utf-8")[:200].decode("utf-8", "ignore")  # systems allow 255 bytes
+    s = s.rstrip(". ")  # Windows drops these without a word
+    return "_" + s if not s or _DEVICE_RE.match(s) else s
+
+
+def split_groups(rows: List[Row], values: List[Any], column: str) -> Dict[Optional[str], List[Row]]:
+    """Value as text -> its rows, in the order of first appearance; None holds the rows without a
+    value. 5, 5.0 and "5" are the same value, as in join()."""
+    groups: Dict[Optional[str], List[Row]] = {}
+    for row, v in zip(rows, values):
+        if isinstance(v, (dict, list)):
+            sys.exit(f"--split: column {column!r} holds nested data; use --flatten or --explode first.")
+        groups.setdefault(None if v is None or v == "" else _key_text(v), []).append(row)
+    return groups
+
+
+def split_names(values: List[Optional[str]]) -> Dict[Optional[str], str]:
+    """Value -> file name without extension, no two of them the same on a system that ignores
+    case ("AT" and "at" are one file on Windows and macOS). A value that can be a file name as it
+    is keeps it; the others get a number where needed."""
+    def same(name: str) -> str:
+        return unicodedata.normalize("NFC", name.casefold())
+
+    wanted = {v: "_empty" if v is None else _file_stem(v) for v in values}
+    names: Dict[Optional[str], str] = {}
+    taken = set()
+    for v in values:
+        if wanted[v] == v and same(v) not in taken:
+            taken.add(same(v))
+            names[v] = v
+    for v in values:
+        if v in names:
+            continue
+        name, n = wanted[v], 2
+        while same(name) in taken:
+            name, n = f"{wanted[v]}_{n}", n + 1
+        taken.add(same(name))
+        names[v] = name
+    return names
+
+
+def write_split(groups: Dict[Optional[str], List[Row]], column: str, folder: str, ext: str,
+                render: Callable[[List[Row]], str], overwrite: bool, max_files: int,
+                inputs: List[str]) -> None:
+    """One file per group in `folder`. Everything that can be wrong is checked before the first
+    file is written. What was written is reported on stderr."""
+    if not groups:
+        print("split: no rows, so no file was written.", file=sys.stderr)
+        return
+    if len(groups) > max_files:
+        sys.exit(f"--split: column {column!r} has {len(groups):,} different values, which would be as "
+                 f"many files. Nothing was written; pass --max-files {len(groups)} if you want them.")
+    if os.path.lexists(folder) and not os.path.isdir(folder):
+        sys.exit(f"--split writes several files, so -o must be a folder; {folder} is a file.")
+    names = {v: f"{stem}.{ext}" for v, stem in split_names(list(groups)).items()}
+    paths = {v: os.path.join(folder, name) for v, name in names.items()}
+    there = [v for v, path in paths.items() if os.path.lexists(path)]
+    for v in there:
+        if any(os.path.exists(paths[v]) and os.path.samefile(paths[v], i) for i in inputs):
+            sys.exit(f"--split: {paths[v]} is an input file and would be overwritten. "
+                     "Nothing was written; choose another folder with -o.")
+    if there and not overwrite:
+        some = ", ".join(names[v] for v in there[:5]) + (", ..." if len(there) > 5 else "")
+        sys.exit(f"--split: {_plural(len(there), 'file')} already in {folder}: {some}. "
+                 "Nothing was written; choose another folder or pass --overwrite.")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        others = {n for n in os.listdir(folder) if n.lower().endswith("." + ext)}
+        for v, rows in groups.items():
+            text = render(rows)
+            # "x" never replaces a file, should the system take two names for one after all.
+            with open(paths[v], "w" if v in there else "x", encoding="utf-8") as f:
+                f.write(text if text.endswith("\n") else text + "\n")
+    except OSError as e:
+        sys.exit(f"--split: cannot write {e.filename or folder}: {e.strerror}. "
+                 "Files written before this one are complete.")
+
+    print(f"split: {_plural(sum(map(len, groups.values())), 'row')} by {column!r} into "
+          f"{_plural(len(groups), 'file')} in {folder}", file=sys.stderr)
+    # A long list is cut; files that are not called like their value come first then.
+    shown = list(groups)
+    limit = 20
+    if len(shown) > limit:
+        shown.sort(key=lambda v: names[v] == f"{v}.{ext}")
+    for v in shown[:limit]:
+        note = "  (no value)" if v is None else ""
+        if v is not None and names[v] != f"{v}.{ext}":
+            note = f"  value {json.dumps(v if len(v) <= 100 else v[:100] + '...', ensure_ascii=False)}"
+        print(f"  {names[v]}: {_plural(len(groups[v]), 'row')}{note}", file=sys.stderr)
+    if len(shown) > limit:
+        print(f"  and {len(shown) - limit:,} more", file=sys.stderr)
+    old = others - {names[v] for v in there}
+    if old:
+        print(f"note: {folder} also holds {_plural(len(old), f'other .{ext} file')} that "
+              "this run did not write.", file=sys.stderr)
+
+
 # ── Writers ───────────────────────────────────────────────────────────────
 
 def _all_keys(rows: List[Row]) -> List[str]:
@@ -755,10 +877,11 @@ def _csv_cell(v: Any) -> Any:
     return v
 
 
-def write_csv(rows: List[Row], delimiter: str = ",") -> str:
+def write_csv(rows: List[Row], delimiter: str = ",", like: Optional[List[Row]] = None) -> str:
+    """`like`: take the columns from these rows, so that several files get the same ones."""
     if not rows:
         return ""
-    keys = _all_keys(rows)
+    keys = _all_keys(like or rows)
     buf = io.StringIO()
     w = csv.DictWriter(buf, fieldnames=keys, delimiter=delimiter,
                        extrasaction="ignore", restval="", lineterminator="\n")
@@ -797,11 +920,13 @@ def _sql_col_kinds(rows: List[Row]) -> Dict[str, str]:
 
 
 def write_sql(rows: List[Row], table: str = "data",
-              dialect: str = "sqlite", batch: int = 500) -> str:
+              dialect: str = "sqlite", batch: int = 500, like: Optional[List[Row]] = None) -> str:
+    """`like`: take the columns and their types from these rows, so that several files describe
+    the same table."""
     if not rows:
         return f"-- No rows to insert into {table}\n"
-    keys = _all_keys(rows)
-    kinds = _sql_col_kinds(rows)
+    keys = _all_keys(like or rows)
+    kinds = _sql_col_kinds(like or rows)
     types = {c: _SQL_TYPES[k][dialect] for c, k in kinds.items()}
 
     q = (lambda n: f"`{n}`") if dialect == "mysql" else (lambda n: f'"{n}"')
@@ -843,10 +968,11 @@ def write_sql(rows: List[Row], table: str = "data",
     return "\n".join(out) + "\n"
 
 
-def write_markdown(rows: List[Row]) -> str:
+def write_markdown(rows: List[Row], like: Optional[List[Row]] = None) -> str:
+    """`like`: take the columns from these rows, so that several files get the same ones."""
     if not rows:
         return "_No data_\n"
-    keys = _all_keys(rows)
+    keys = _all_keys(like or rows)
 
     def cell(x: Any) -> str:
         if x is None:
@@ -951,6 +1077,7 @@ examples:
   transform.py data.csv --to sql --batch 1000 -o seed.sql
   transform.py orders.csv --to csv --where "total>=100" --sort total:desc --select id,total
   transform.py orders.csv --to csv --join customers.json --on customer_id=id --how left
+  transform.py orders.csv --to csv --split country -o by-country/
         """,
     )
     p.add_argument("input", nargs="?", default="-",
@@ -1002,6 +1129,12 @@ examples:
     p.add_argument("--how", choices=["inner", "left"], default=None,
                    help="--join: inner keeps rows with a partner (default), left keeps every row "
                         "of the input")
+    p.add_argument("--split", metavar="COL",
+                   help="Write one file per value of this column into the folder given with -o")
+    p.add_argument("--overwrite", action="store_true",
+                   help="--split: replace files that are already in the folder")
+    p.add_argument("--max-files", type=int, default=None, metavar="N",
+                   help=f"--split: stop if there would be more files than this (default: {_MAX_FILES})")
     p.add_argument("--no-infer", action="store_true",
                    help="Keep all values as strings; skip type inference")
     p.add_argument("--stream", action="store_true",
@@ -1011,7 +1144,7 @@ examples:
     p.add_argument("--encoding", default=None,
                    help="Force input encoding (default: auto-detect UTF-8 / Latin-1)")
     p.add_argument("-o", "--output", default=None,
-                   help="Write output to this file instead of stdout")
+                   help="Write output to this file instead of stdout (with --split: to this folder)")
     return p
 
 
@@ -1074,6 +1207,12 @@ def main() -> None:
         sys.exit("--join needs the key column: --on id, or --on customer_id=id.")
     if args.join is not None and streaming:
         sys.exit("--join needs all rows in memory; run it without --stream.")
+    if args.split is None and (args.overwrite or args.max_files is not None):
+        sys.exit("--overwrite and --max-files belong to --split COLUMN.")
+    if args.split is not None and not args.output:
+        sys.exit("--split writes several files: name a folder for them with -o.")
+    if args.split is not None and streaming:
+        sys.exit("--split needs all rows in memory; run it without --stream.")
     on = parse_on(args.on) if args.join is not None else []
     cells = infer and from_fmt in ("csv", "tsv", "markdown")
     if args.join is not None:
@@ -1117,8 +1256,9 @@ def main() -> None:
         names = (os.path.basename(src) if src else "the input", os.path.basename(args.join))
         rows_iter = iter(join(list(rows_iter), other, on, args.how or "inner", nulls,
                               (cells, other_cells), names))
-    if where or sort or select or rename:
-        rows_iter = shape(rows_iter, where, sort, select, rename, nulls)
+    split_values: List[Any] = []
+    if where or sort or select or rename or args.split is not None:
+        rows_iter = shape(rows_iter, where, sort, select, rename, nulls, args.split, split_values)
 
     # ── Write
     if streaming:
@@ -1161,23 +1301,32 @@ def main() -> None:
         return
     else:
         rows: List[Row] = list(rows_iter)
-        if to_fmt == "json":
-            result = write_json(rows, pretty=args.pretty)
-        elif to_fmt == "ndjson":
-            result = write_ndjson(rows)
-        elif to_fmt in ("csv", "tsv"):
-            result = write_csv(rows, delimiter=out_delim)
-        elif to_fmt == "sql":
-            result = write_sql(rows, table=args.table,
-                               dialect=args.dialect, batch=args.batch)
-        elif to_fmt == "markdown":
-            result = write_markdown(rows)
-        elif to_fmt == "yaml":
-            result = write_yaml(rows)
-        elif to_fmt == "toml":
-            result = write_toml(rows)
-        else:
-            sys.exit(f"Unsupported output format: {to_fmt!r}")
+
+        def render(part: List[Row]) -> str:
+            # Files made by --split share the columns and SQL types of all rows, so they load
+            # into one table.
+            if to_fmt == "json":
+                return write_json(part, pretty=args.pretty)
+            if to_fmt == "ndjson":
+                return write_ndjson(part)
+            if to_fmt in ("csv", "tsv"):
+                return write_csv(part, delimiter=out_delim, like=rows)
+            if to_fmt == "sql":
+                return write_sql(part, table=args.table, dialect=args.dialect,
+                                 batch=args.batch, like=rows)
+            if to_fmt == "markdown":
+                return write_markdown(part, like=rows)
+            if to_fmt == "yaml":
+                return write_yaml(part)
+            return write_toml(part)
+
+        if args.split is not None:
+            write_split(split_groups(rows, split_values, args.split), args.split, args.output,
+                        _EXTENSIONS.get(to_fmt, args.to), render, args.overwrite,
+                        _MAX_FILES if args.max_files is None else args.max_files,
+                        [f for f in (src, args.join) if f])
+            return
+        result = render(rows)
 
     # ── Emit
     if args.output:

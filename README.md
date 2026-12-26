@@ -75,6 +75,7 @@ This Claude Code skill gives Claude two powerful Python scripts and expert knowl
 | "What columns and types are in my data file?" | Runs `infer_schema.py data.csv --output summary` |
 | "Generate a CREATE TABLE for this CSV" | Runs `infer_schema.py data.csv --output sql` |
 | "Add the customer names to these orders" | Runs `transform.py orders.csv --to csv --join customers.csv --on customer_id=id` |
+| "Give me one file per country" | Runs `transform.py orders.csv --to csv --split country -o by-country/` |
 | "Make this a markdown table" | Runs `transform.py data.csv --to markdown` |
 
 **No external dependencies for CSV, TSV, JSON and NDJSON.** Pure Python 3.8+ stdlib; reading YAML needs `pip install pyyaml`, and reading TOML on Python 3.8–3.10 needs `pip install tomli`.
@@ -205,6 +206,32 @@ join: 3 of 5 rows of orders.csv found a partner in customers.json; 2 left out; 3
 ```
 The two files may have different formats. The type of the key is decided over both files, so the ZIP code `80331` matches even if only one file also holds `01067`. An empty key matches nothing. A key that occurs several times in the second file gives one row each, and the report says so. A column name that both files use gets a number (`name_2`) and a warning. Limits: keys must be equal, including case and blanks (text keys are in quotes in the report, so a stray blank shows); both files are read into memory (no `--stream`); the second file needs a header line and an extension that tells its format.
 
+### One file per value
+```bash
+# One CSV per country, in the folder by-country (made if it is missing)
+python transform.py orders.csv --to csv --split country -o by-country
+```
+```
+$ cat orders.csv
+id,country,total
+1,AT,120.50
+2,DE,80
+3,at,15
+4,,40
+5,Bosnia/Herzegovina,9.99
+6,AT,12
+
+split: 6 rows by 'country' into 5 files in by-country
+  AT.csv: 2 rows
+  DE.csv: 1 row
+  at_2.csv: 1 row  value "at"
+  _empty.csv: 1 row  (no value)
+  Bosnia_Herzegovina.csv: 1 row  value "Bosnia/Herzegovina"
+```
+Characters that a file name cannot have on Windows, macOS or Linux become `_`, and values that would share a file (`AT` and `at` on Windows) get a number, so no row is lost; the report names every file that is not called like its value (in a list of more than 20 files those come first, and the list is cut at 20). Files that are already in the folder are not touched: the run stops before it writes anything, unless you pass `--overwrite`. An input file is never replaced. Every file has the same columns and SQL types, so the files of `--to sql` load into one table.
+
+Limits: all rows are read into memory (no `--stream`); more than 1,000 files need `--max-files N`; values are the converted ones, so with the default null list Namibia's `NA` counts as empty (pass `--null-values ""` to keep it).
+
 ### Schema inference
 ```bash
 # Human-readable column summary
@@ -260,6 +287,7 @@ usage: transform.py [-h] --to FORMAT [--from FORMAT] [--table NAME]
                     [--explode FIELD] [--where COND] [--sort COLS]
                     [--select COLS] [--rename OLD=NEW]
                     [--join FILE] [--on COLS] [--how inner|left]
+                    [--split COL] [--overwrite] [--max-files N]
                     [--no-infer] [--stream] [--pretty]
                     [--encoding ENC] [-o FILE]
                     [input]
@@ -279,11 +307,14 @@ Key flags:
   --join         Add the columns of a second file where the key is the same
   --on           Key for --join: id, or customer_id=id; several with commas
   --how          inner: rows with a partner (default); left: every row of the input
+  --split        Write one file per value of this column into the folder given with -o
+  --overwrite    With --split: replace files that are already in the folder
+  --max-files    With --split: stop if there would be more files than this (default: 1000)
   --null-values  Extra null strings, comma-separated
   --no-infer     Keep all values as strings
   --stream       Write rows as they are read (CSV/TSV/NDJSON output; JSON/YAML/TOML/Markdown input is still read whole)
   --pretty       Pretty-print JSON output
-  -o FILE        Write to file instead of stdout
+  -o FILE        Write to file instead of stdout (with --split: the folder)
 ```
 
 ## infer_schema.py — Full Options
